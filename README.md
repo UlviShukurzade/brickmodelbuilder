@@ -8,6 +8,12 @@ what it did to it, so you can see what a model is doing instead of treating it a
 loss curves live. When the model is trained, deploy it as a REST API with one click or
 download it as plain PyTorch code, ONNX, TorchScript or a ready-to-run Docker bundle.
 
+![A spiral classifier learning live in Brick: every layer is drawn over the whole input plane, and the Output paints its guess around the data](docs/images/watch-it-learn.jpg)
+
+*Watch it learn: press play on the Build tab and the model trains right there. For 2-D data every layer is drawn over the whole
+plane: the first Linear draws straight lines, ReLU folds them, the next layers bend them into curves, and the Output paints its
+guess around the data (right: the spiral it found, 99% right on examples it never trained on).*
+
 ## Quick start
 
 Requires Python 3.10+, [uv](https://docs.astral.sh/uv/) and Node 18+.
@@ -25,6 +31,42 @@ cd backend && uv run uvicorn brick.server:app --reload --port 8000
 cd frontend && npm install && npm run dev       # http://localhost:5173, proxies /api to :8000
 cd backend && uv run pytest                     # end-to-end tests: build → train → deploy → export
 ```
+
+## A quick tour
+
+**Race two versions.** Pin your model as A, change something, and watch both learn from the same start on the same batches.
+Here B has no ReLU, so it can only cut the plane with straight lines: 43% against A's 100%.
+
+![Racing a spiral classifier with and without ReLU](docs/images/race.jpg)
+
+**What it learned.** The digit model's first layer after a few hundred steps: 32 little filters, and below them what they make of
+your example.
+
+![The learned 3×3 filters of the first Conv 2D layer, with the feature maps they produce for one digit](docs/images/what-it-learned.jpg)
+
+**Why this guess?** The Output shows which pixels pushed the model toward its answer (orange) and which pushed against it (blue).
+Here it reads a 3 as a 5.
+
+![A digit the model gets wrong, with the pixels that pushed it toward its guess highlighted](docs/images/why-this-guess.jpg)
+
+**Where it's wrong.** The examples it still gets wrong, most confident mistakes first. Click one to follow it through every layer.
+
+![The Overview listing the one held-out digit the model still gets wrong](docs/images/where-its-wrong.jpg)
+
+**Language models too.** A tiny GPT learning to write stories: each Transformer Block shows who looks at whom. With Causal on,
+the triangle shows that no character ever looks ahead.
+
+![Attention map of a tiny GPT: a lower triangle, each character looking only at earlier ones](docs/images/attention.jpg)
+
+**Train for real.** Live loss and accuracy, a confusion matrix, and for other tasks the decision boundary, sample predictions or
+the text it writes after each epoch.
+
+![The Train tab after three epochs on MNIST: 99% validation accuracy, loss and accuracy curves, confusion matrix](docs/images/train.jpg)
+
+**Deploy.** One click gives a REST endpoint and a playground: draw a digit and it reads it. Or download it as PyTorch, ONNX,
+TorchScript or a Docker bundle.
+
+![The Deploy tab: a hand-drawn 7 recognized with 100% confidence, plus the API endpoint and export options](docs/images/deploy.jpg)
 
 ## What's in the box
 

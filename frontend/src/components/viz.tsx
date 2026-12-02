@@ -830,7 +830,9 @@ function WhyPixels({ why, img }: { why: Extract<WhyViz, { kind: 'pixels' }>; img
     const q = int8(why)
     const raw = img ? bytes(img) : null
     const ch = img?.channels ?? 1
-    const invert = ch === 1 // digits are white on black: show them dark on light so the colors stand out
+    // the example in soft gray on dark, so the pushes (orange toward the guess, blue against) stand out
+    const TOWARD: RGB = [255, 150, 60]
+    const AGAINST: RGB = [80, 150, 255]
     return (px) => {
       for (let i = 0; i < why.h * why.w; i++) {
         let g = 0.5
@@ -838,12 +840,11 @@ function WhyPixels({ why, img }: { why: Extract<WhyViz, { kind: 'pixels' }>; img
           let sum = 0
           for (let c = 0; c < ch; c++) sum += raw[i * ch + c]
           g = sum / ch / 255
-          if (invert) g = 1 - g
         }
-        const base: RGB = [g * 150 + 20, g * 150 + 20, g * 150 + 24]
+        const base: RGB = [g * 95 + 16, g * 95 + 18, g * 95 + 24]
         const v = q[i] / 127
-        const a = Math.min(1, Math.abs(v) * 2.4) ** 0.7
-        const c = mix(base, divColor(v >= 0 ? 1 : -1), a)
+        const a = Math.min(1, Math.abs(v) * 3) ** 0.6
+        const c = mix(base, v >= 0 ? TOWARD : AGAINST, a * 0.92)
         px.set([c[0], c[1], c[2], 255], i * 4)
       }
     }
