@@ -1,0 +1,312 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ReactFlowProvider } from '@xyflow/react'
+import { api, type ProjectSummary, type Template } from './api'
+import { useStore } from './store'
+import Editor from './components/Editor'
+import TrainView from './components/TrainView'
+import DeployView from './components/DeployView'
+import { Modal, Spinner } from './components/ui'
+
+/** Re-analyze the graph (shapes, errors) whenever it changes. */
+function useAnalysis() {
+  const nodes = useStore((s) => s.nodes)
+  const edges = useStore((s) => s.edges)
+  const dataset = useStore((s) => s.project?.dataset ?? null)
+  const sig = useMemo(
+    () =>
+      JSON.stringify([
+        nodes.map((n) => [n.id, n.data.brick, n.data.params, Math.round(n.position.x / 40)]),
+        edges.map((e) => [e.source, e.target]),
+        dataset,
+      ]),
+    [nodes, edges, dataset],
+  )
+  useEffect(() => {
+    if (!nodes.length) return
+    let cancelled = false
+    const t = setTimeout(async () => {
+      try {
+        const res = await api.analyze(useStore.getState().graph(), dataset)
+        if (!cancelled) useStore.setState({ analysis: res })
+      } catch {
+        /* backend restarting; next edit retries */
+      }
+    }, 180)
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sig])
+}
+
+/** Save the project shortly after any change. */
+function useAutosave() {
+  const project = useStore((s) => s.project)
+  const nodes = useStore((s) => s.nodes)
+  const edges = useStore((s) => s.edges)
+  const first = useRef(true)
+  const sig = useMemo(
+    () =>
+      project
+        ? JSON.stringify([project.id, project.name, project.dataset, project.training, useStore.getState().graph()])
+        : '',
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [project, nodes, edges],
+  )
+  const lastId = useRef<string | null>(null)
+  useEffect(() => {
+    if (!project) return
+    if (first.current || lastId.current !== project.id) {
+      first.current = false
+      lastId.current = project.id
+      return
+    }
+    useStore.setState({ saving: 'saving' })
+    const t = setTimeout(async () => {
+      const s = useStore.getState()
+      if (!s.project) return
+      try {
+        await api.saveProject({
+          id: s.project.id,
+          name: s.project.name,
+          graph: s.graph(),
+          dataset: s.project.dataset,
+          training: s.project.training,
+        })
+        useStore.setState({ saving: 'saved' })
+      } catch {
+        useStore.setState({ saving: 'error' })
+      }
+    }, 700)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sig])
+}
+
+function TemplateGallery({ onClose, closable }: { onClose: () => void; closable: boolean }) {
+  const [templates, setTemplates] = useState<Template[] | null>(null)
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
+  const [busy, setBusy] = useState<string | null>(null)
+  const { openProject, notify } = useStore.getState()
+  useEffect(() => {
+    api.templates().then(setTemplates)
+    api.projects().then(setProjects)
+  }, [])
+  const create = async (t: Template) => {
+    setBusy(t.id)
+    try {
+      const p = await api.createProject(t.id)
+      await openProject(p.id)
+      onClose()
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <Modal title="Start a new model" onClose={closable ? onClose : () => {}} wide>
+      <div className="tpl-grid">
+        {templates?.map((t) => (
+          <button key={t.id} className="tpl" onClick={() => create(t)} disabled={!!busy}>
+            <MiniGraph t={t} />
+            <div className="tpl-info">
+              <div className="tpl-name">
+                {t.name} {busy === t.id && <Spinner />}
+              </div>
+              <div className="tpl-sub">{t.subtitle}</div>
+              <div className="tpl-desc">{t.description}</div>
+            </div>
+          </button>
+        )) ?? <Spinner />}
+      </div>
+      {projects.length > 0 && (
+        <>
+          <div className="section-title">Or open a recent project</div>
+          <div className="recent">
+            {projects.slice(0, 8).map((p) => (
+              <button
+                key={p.id}
+                className="recent-item"
+                onClick={async () => {
+                  await openProject(p.id)
+                  onClose()
+                }}
+              >
+                <b>{p.name}</b>
+                <span>{new Date(p.updated * 1000).toLocaleDateString()}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </Modal>
+  )
+}
+
+function MiniGraph({ t }: { t: Template }) {
+  const specs = useStore((s) => s.specs)
+  const colors: Record<string, string> = {
+    Data: '#94a3b8', Dense: '#5b8def', Convolution: '#a77bff', Pooling: '#2fbfd0', Activation: '#f2b33d',
+    Normalization: '#45c486', Shape: '#8d9bb5', Merge: '#ee6aa7', Sequence: '#f4834a',
+  }
+  const ns = t.graph.nodes
+  const xs = ns.map((n) => n.position.x)
+  const ys = ns.map((n) => n.position.y)
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs) + 180
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys) + 50
+  return (
+    <svg className="mini-graph" viewBox={`${minX - 20} ${minY - 20} ${maxX - minX + 40} ${maxY - minY + 40}`} preserveAspectRatio="xMidYMid meet">
+      {t.graph.edges.map((e, i) => {
+        const a = ns.find((n) => n.id === e.source)!
+        const b = ns.find((n) => n.id === e.target)!
+        return <line key={i} x1={a.position.x + 90} y1={a.position.y + 44} x2={b.position.x + 90} y2={b.position.y} stroke="#3a4150" strokeWidth={6} />
+      })}
+      {ns.map((n) => (
+        <rect key={n.id} x={n.position.x} y={n.position.y} width={180} height={44} rx={10} fill={colors[specs[n.type]?.category] ?? '#666'} opacity={0.85} />
+      ))}
+    </svg>
+  )
+}
+
+function TopBar({ onNew }: { onNew: () => void }) {
+  const project = useStore((s) => s.project)
+  const tab = useStore((s) => s.tab)
+  const saving = useStore((s) => s.saving)
+  const analysis = useStore((s) => s.analysis)
+  const system = useStore((s) => s.system)
+  const { setTab, setProjectName } = useStore.getState()
+  const gpu = system?.devices.includes('cuda') ? 'CUDA GPU' : system?.devices.includes('mps') ? 'Apple GPU' : 'CPU'
+  return (
+    <header className="topbar">
+      <div className="brand">
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden>
+          <rect x="2" y="13" width="9" height="7" rx="1.5" fill="#f26b3a" />
+          <rect x="13" y="13" width="9" height="7" rx="1.5" fill="#f2b33d" />
+          <rect x="7.5" y="4" width="9" height="7" rx="1.5" fill="#5b8def" />
+        </svg>
+        <span>Brick</span>
+      </div>
+      {project && (
+        <input
+          className="project-name"
+          value={project.name}
+          onChange={(e) => setProjectName(e.target.value)}
+          aria-label="Project name"
+        />
+      )}
+      <nav className="tabs">
+        {(
+          [
+            ['build', 'Build'],
+            ['train', 'Train'],
+            ['deploy', 'Deploy'],
+          ] as const
+        ).map(([k, label], i) => (
+          <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
+            <span className="step">{i + 1}</span>
+            {label}
+            {k === 'build' && analysis && !analysis.ok && <span className="tab-dot" />}
+          </button>
+        ))}
+      </nav>
+      <div className="topbar-right">
+        <span className={`save-state ${saving}`}>
+          {saving === 'saving' ? 'Saving…' : saving === 'error' ? 'Not saved' : saving === 'saved' ? 'Saved' : ''}
+        </span>
+        <span className="device-chip" title={`PyTorch ${system?.torch}`}>
+          {gpu}
+        </span>
+        <button className="btn ghost small" onClick={onNew}>
+          Projects
+        </button>
+      </div>
+    </header>
+  )
+}
+
+function Toast() {
+  const toast = useStore((s) => s.toast)
+  if (!toast) return null
+  return (
+    <div className={`toast ${toast.kind}`} onClick={() => useStore.setState({ toast: null })}>
+      {toast.msg}
+    </div>
+  )
+}
+
+export default function App() {
+  const project = useStore((s) => s.project)
+  const tab = useStore((s) => s.tab)
+  const catalog = useStore((s) => s.catalog)
+  const [gallery, setGallery] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  useAnalysis()
+  useAutosave()
+
+  useEffect(() => {
+    ;(async () => {
+      try {
+        await useStore.getState().init()
+        let last: string | null = null
+        try {
+          last = localStorage.getItem('brick:lastProject')
+        } catch {
+          /* storage unavailable */
+        }
+        if (last) {
+          try {
+            await useStore.getState().openProject(last)
+            return
+          } catch {
+            /* project deleted */
+          }
+        }
+        const projects = await api.projects()
+        if (projects[0]) await useStore.getState().openProject(projects[0].id)
+        else setGallery(true)
+      } catch {
+        setError('Can’t reach the Brick backend. Start it with `uv run brick` in the backend folder.')
+      }
+    })()
+  }, [])
+
+  if (error) {
+    return (
+      <div className="boot">
+        <div className="callout error">{error}</div>
+      </div>
+    )
+  }
+  if (!catalog) {
+    return (
+      <div className="boot">
+        <Spinner />
+      </div>
+    )
+  }
+
+  return (
+    <div className="app dark">
+      <TopBar onNew={() => setGallery(true)} />
+      <div className="main">
+        {project && (
+          <>
+            <div className="view" hidden={tab !== 'build'}>
+              <ReactFlowProvider>
+                <Editor />
+              </ReactFlowProvider>
+            </div>
+            {tab === 'train' && <TrainView />}
+            {tab === 'deploy' && <DeployView />}
+          </>
+        )}
+      </div>
+      {(gallery || !project) && <TemplateGallery onClose={() => setGallery(false)} closable={!!project} />}
+      <Toast />
+    </div>
+  )
+}
