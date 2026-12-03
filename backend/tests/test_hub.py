@@ -220,3 +220,191 @@ def test_reviews_dataset_and_a_sentence_model():
     typed = preview.run(graph, {"id": "reviews", "context": 96}, text="not bad at all.")
     assert typed["typed"] and typed["nodes"]["o"]["prediction"]["target"] == -1
     assert typed["nodes"]["o"]["why"]["kind"] == "tokens" and len(typed["nodes"]["o"]["why"]["values"]) == len("not bad at all.")
+
+
+# ---------------------------------------------------------------- the smaller models (2026-12-03, second round)
+def heads_of(z, n, H):
+    return z.view(z.shape[0], n, H, z.shape[-1] // H).transpose(1, 2)
+
+
+def test_gpt_neo_matches_reference():
+    """GPT-Neo doesn't scale its attention scores; Brick's attention does, so the queries are scaled up instead."""
+    d, H, L, V, P = 16, 4, 2, 40, 32
+    p0 = "transformer."
+    t = {p0 + "wte.weight": rand(V, d), p0 + "wpe.weight": rand(P, d), **norm(p0 + "ln_f", d)}
+    for i in range(L):
+        p = f"{p0}h.{i}."
+        t |= {**norm(p + "ln_1", d), **norm(p + "ln_2", d), p + "mlp.c_fc.weight": rand(4 * d, d), p + "mlp.c_fc.bias": rand(4 * d),
+              p + "mlp.c_proj.weight": rand(d, 4 * d), p + "mlp.c_proj.bias": rand(d),
+              p + "attn.attention.out_proj.weight": rand(d, d), p + "attn.attention.out_proj.bias": rand(d),
+              p + "attn.attention.bias": torch.ones(1, 1, P, P, dtype=torch.bool)}
+        t |= {p + f"attn.attention.{x}_proj.weight": rand(d, d, scale=0.5) for x in "qkv"}
+    cfg = {"model_type": "gpt_neo", "hidden_size": d, "num_heads": H, "num_layers": L, "max_position_embeddings": P,
+           "vocab_size": V, "activation_function": "gelu_new", "window_size": 256}
+    m = open_model("test/tiny-neo", "gpt_neo", cfg, t)
+    gm, _ = build(m, (12,), "long")
+    ids = torch.randint(0, V, (2, 12), generator=g)
+    T = 12
+    x = t[p0 + "wte.weight"][ids] + t[p0 + "wpe.weight"][:T]
+    for i in range(L):
+        p = f"{p0}h.{i}."
+        h = F.layer_norm(x, (d,), t[p + "ln_1.weight"], t[p + "ln_1.bias"], 1e-5)
+        q, k, v = (heads_of(h @ t[p + f"attn.attention.{n}_proj.weight"].T, T, H) for n in "qkv")
+        att = (q @ k.transpose(-2, -1)).masked_fill(torch.ones(T, T, dtype=torch.bool).triu(1), float("-inf")).softmax(-1)
+        y = (att @ v).transpose(1, 2).reshape(2, T, d)
+        x = x + y @ t[p + "attn.attention.out_proj.weight"].T + t[p + "attn.attention.out_proj.bias"]
+        h = F.layer_norm(x, (d,), t[p + "ln_2.weight"], t[p + "ln_2.bias"], 1e-5)
+        x = x + F.gelu(h @ t[p + "mlp.c_fc.weight"].T + t[p + "mlp.c_fc.bias"], approximate="tanh") @ t[p + "mlp.c_proj.weight"].T \
+            + t[p + "mlp.c_proj.bias"]
+    want = F.layer_norm(x, (d,), t[p0 + "ln_f.weight"], t[p0 + "ln_f.bias"], 1e-5) @ t[p0 + "wte.weight"].T
+    with torch.no_grad():
+        assert torch.allclose(gm(ids), want, atol=1e-4)
+
+
+def test_bert_matches_reference():
+    d, H, L, V, P, FF = 16, 2, 2, 40, 32, 32
+    e = "bert.embeddings."
+    t = {e + "word_embeddings.weight": rand(V, d), e + "position_embeddings.weight": rand(P, d),
+         e + "token_type_embeddings.weight": rand(2, d), **norm(e + "LayerNorm", d),
+         "bert.pooler.dense.weight": rand(d, d), "bert.pooler.dense.bias": rand(d), "classifier.weight": rand(2, d),
+         "classifier.bias": rand(2)}
+    for i in range(L):
+        p = f"bert.encoder.layer.{i}."
+        for n in ("attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense"):
+            t |= {p + n + ".weight": rand(d, d), p + n + ".bias": rand(d)}
+        t |= {p + "intermediate.dense.weight": rand(FF, d), p + "intermediate.dense.bias": rand(FF),
+              p + "output.dense.weight": rand(d, FF), p + "output.dense.bias": rand(d),
+              **norm(p + "attention.output.LayerNorm", d), **norm(p + "output.LayerNorm", d)}
+    cfg = {"model_type": "bert", "hidden_size": d, "num_attention_heads": H, "num_hidden_layers": L, "intermediate_size": FF,
+           "vocab_size": V, "max_position_embeddings": P, "hidden_act": "gelu", "id2label": {"0": "negative", "1": "positive"}}
+    m = open_model("test/tiny-bert", "bert", cfg, t)
+    gm, _ = build(m, (10,), "long")
+    ids = torch.randint(0, V, (3, 10), generator=g)
+    T = 10
+    ln = lambda z, name: F.layer_norm(z, (d,), t[name + ".weight"], t[name + ".bias"], 1e-12)  # noqa: E731
+    lin = lambda z, name: z @ t[name + ".weight"].T + t[name + ".bias"]  # noqa: E731
+    x = ln(t[e + "word_embeddings.weight"][ids] + t[e + "position_embeddings.weight"][:T] + t[e + "token_type_embeddings.weight"][0],
+           e + "LayerNorm")
+    for i in range(L):
+        p = f"bert.encoder.layer.{i}."
+        q, k, v = (heads_of(lin(x, p + f"attention.self.{n}"), T, H) for n in ("query", "key", "value"))
+        y = ((q @ k.transpose(-2, -1) / math.sqrt(d // H)).softmax(-1) @ v).transpose(1, 2).reshape(3, T, d)
+        x = ln(x + lin(y, p + "attention.output.dense"), p + "attention.output.LayerNorm")
+        x = ln(x + lin(F.gelu(lin(x, p + "intermediate.dense")), p + "output.dense"), p + "output.LayerNorm")
+    want = lin(torch.tanh(lin(x[:, 0], "bert.pooler.dense")), "classifier")
+    with torch.no_grad():
+        assert torch.allclose(gm(ids), want, atol=1e-3)
+
+
+def test_vit_matches_reference_and_shows_where_it_looks():
+    d, H, L, FF, patch, size = 16, 2, 2, 32, 8, 32
+    e = "vit.embeddings."
+    n = (size // patch) ** 2
+    t = {e + "cls_token": rand(1, 1, d), e + "position_embeddings": rand(1, n + 1, d),
+         e + "patch_embeddings.projection.weight": rand(d, 3, patch, patch, scale=0.05), e + "patch_embeddings.projection.bias": rand(d),
+         **norm("vit.layernorm", d), "classifier.weight": rand(5, d), "classifier.bias": rand(5)}
+    for i in range(L):
+        p = f"vit.encoder.layer.{i}."
+        for nm in ("attention.attention.query", "attention.attention.key", "attention.attention.value", "attention.output.dense"):
+            t |= {p + nm + ".weight": rand(d, d), p + nm + ".bias": rand(d)}
+        t |= {p + "intermediate.dense.weight": rand(FF, d), p + "intermediate.dense.bias": rand(FF),
+              p + "output.dense.weight": rand(d, FF), p + "output.dense.bias": rand(d),
+              **norm(p + "layernorm_before", d), **norm(p + "layernorm_after", d)}
+    cfg = {"model_type": "vit", "hidden_size": d, "num_attention_heads": H, "num_hidden_layers": L, "intermediate_size": FF,
+           "patch_size": patch, "image_size": size, "hidden_act": "gelu", "id2label": {str(i): f"kind {i}" for i in range(5)}}
+    m = open_model("test/tiny-vit", "vit", cfg, t)
+    gm, _ = build(m)
+    img = torch.randn(2, 3, size, size, generator=g)
+    T = n + 1
+    ln = lambda z, name: F.layer_norm(z, (d,), t[name + ".weight"], t[name + ".bias"], 1e-12)  # noqa: E731
+    lin = lambda z, name: z @ t[name + ".weight"].T + t[name + ".bias"]  # noqa: E731
+    x = F.conv2d(img, t[e + "patch_embeddings.projection.weight"], t[e + "patch_embeddings.projection.bias"], stride=patch)
+    x = torch.cat([t[e + "cls_token"].expand(2, -1, -1), x.flatten(2).transpose(1, 2)], 1) + t[e + "position_embeddings"]
+    for i in range(L):
+        p = f"vit.encoder.layer.{i}."
+        h = ln(x, p + "layernorm_before")
+        q, k, v = (heads_of(lin(h, p + f"attention.attention.{nm}"), T, H) for nm in ("query", "key", "value"))
+        x = x + lin(((q @ k.transpose(-2, -1) / math.sqrt(d // H)).softmax(-1) @ v).transpose(1, 2).reshape(2, T, d),
+                    p + "attention.output.dense")
+        x = x + lin(F.gelu(lin(ln(x, p + "layernorm_after"), p + "intermediate.dense")), p + "output.dense")
+    want = lin(ln(x, "vit.layernorm")[:, 0], "classifier")
+    with torch.no_grad():
+        assert torch.allclose(gm(img), want, atol=1e-3)
+
+    # in the preview, each block says where its class token looks: a grid of patches per head
+    w = torch.rand(H, T, T).softmax(-1)
+    pm = preview._patch_map(w)
+    assert pm["grid"] == size // patch and pm["heads"] == H
+    assert preview._patch_map(torch.rand(H, 7, 7)) is None  # not a class token plus a square grid
+
+
+def test_cifar_resnet_from_timm_matches_reference():
+    """timm's layout; a 3×3 first filter means the small-photo version: no shrinking at the start."""
+    t = {"conv1.weight": rand(8, 3, 3, 3), **bn("bn1", 8),
+         "layer1.0.conv1.weight": rand(8, 8, 3, 3), **bn("layer1.0.bn1", 8), "layer1.0.conv2.weight": rand(8, 8, 3, 3),
+         **bn("layer1.0.bn2", 8), "layer2.0.conv1.weight": rand(16, 8, 3, 3), **bn("layer2.0.bn1", 16),
+         "layer2.0.conv2.weight": rand(16, 16, 3, 3), **bn("layer2.0.bn2", 16), "layer2.0.downsample.0.weight": rand(16, 8, 1, 1),
+         **bn("layer2.0.downsample.1", 16), "fc.weight": rand(10, 16), "fc.bias": rand(10)}
+    cfg = {"architecture": "resnet18", "num_classes": 10, "input_size": [3, 32, 32], "mean": [0.5] * 3, "std": [0.25] * 3}
+    m = open_model("test/tiny-cifar-resnet", "timm_resnet", cfg, t)
+    assert m["prepare"]["size"] == 32 and m["dataset"]["prepare"]["mean"] == [0.5] * 3
+    gm, _ = build(m)
+
+    def cbn(x, conv, b_, stride, relu):
+        x = F.conv2d(x, t[conv], stride=stride, padding=t[conv].shape[-1] // 2)
+        x = F.batch_norm(x, t[b_ + ".running_mean"], t[b_ + ".running_var"], t[b_ + ".weight"], t[b_ + ".bias"], False, 0.0, 1e-5)
+        return F.relu(x) if relu else x
+
+    x = torch.randn(2, 3, 32, 32, generator=g)
+    h = cbn(x, "conv1.weight", "bn1", 1, True)  # no max pool
+    h = F.relu(h + cbn(cbn(h, "layer1.0.conv1.weight", "layer1.0.bn1", 1, True), "layer1.0.conv2.weight", "layer1.0.bn2", 1, False))
+    h = F.relu(cbn(h, "layer2.0.downsample.0.weight", "layer2.0.downsample.1", 2, False)
+               + cbn(cbn(h, "layer2.0.conv1.weight", "layer2.0.bn1", 2, True), "layer2.0.conv2.weight", "layer2.0.bn2", 1, False))
+    want = h.mean((2, 3)) @ t["fc.weight"].T + t["fc.bias"]
+    with torch.no_grad():
+        assert torch.allclose(gm(x), want, atol=1e-4)
+
+
+def test_mobilenetv2_from_timm_matches_reference():
+    """Seven stages of one block each: widen, filter every map on its own, narrow, and skip when sizes match."""
+    rw = lambda *shape: rand(*shape, scale=0.3)  # noqa: E731
+
+    def bn(prefix, c):  # numbers kept near 1 through every block, so neither ReLU6's 0 nor its 6 flattens them
+        return {f"{prefix}.weight": 1 + rand(c, scale=0.1), f"{prefix}.bias": 0.5 + rand(c, scale=0.3),
+                f"{prefix}.running_mean": torch.zeros(c), f"{prefix}.running_var": torch.ones(c),
+                f"{prefix}.num_batches_tracked": torch.tensor(3)}
+
+    chans = [(8, 8), (8, 12), (12, 12), (12, 16), (16, 16), (16, 20), (20, 20)]  # (in, out) per stage
+    t = {"conv_stem.weight": rw(8, 3, 3, 3), **bn("bn1", 8), "conv_head.weight": rw(24, 20, 1, 1), **bn("bn2", 24),
+         "classifier.weight": rw(5, 24), "classifier.bias": rw(5)}
+    t |= {"blocks.0.0.conv_dw.weight": rw(8, 1, 3, 3), **bn("blocks.0.0.bn1", 8), "blocks.0.0.conv_pw.weight": rw(8, 8, 1, 1),
+          **bn("blocks.0.0.bn2", 8)}
+    for si, (ci, co) in enumerate(chans[1:], start=1):
+        p, mid = f"blocks.{si}.0", ci * 2
+        t |= {f"{p}.conv_pw.weight": rw(mid, ci, 1, 1), **bn(f"{p}.bn1", mid), f"{p}.conv_dw.weight": rw(mid, 1, 3, 3),
+              **bn(f"{p}.bn2", mid), f"{p}.conv_pwl.weight": rw(co, mid, 1, 1), **bn(f"{p}.bn3", co)}
+    cfg = {"architecture": "mobilenetv2_100", "num_classes": 5, "input_size": [3, 64, 64]}
+    m = open_model("test/tiny-mobilenet", "timm_mobilenetv2", cfg, t)
+    gm, an = build(m)
+    assert sum(1 for r in an.nodes.values() if r.pretrained) == 2 + 4 + 6 * 6 + 2 + 1  # every conv, batch norm and the last Linear
+    assert m["labels"] == [f"class {i}" for i in range(1, 6)]  # no names in its config: numbered
+
+    def bnf(x, b_):
+        return F.batch_norm(x, t[b_ + ".running_mean"], t[b_ + ".running_var"], t[b_ + ".weight"], t[b_ + ".bias"], False, 0.0, 1e-5)
+
+    x = torch.randn(2, 3, 64, 64, generator=g)
+    h = F.relu6(bnf(F.conv2d(x, t["conv_stem.weight"], stride=2, padding=1), "bn1"))
+    y = F.relu6(bnf(F.conv2d(h, t["blocks.0.0.conv_dw.weight"], padding=1, groups=8), "blocks.0.0.bn1"))
+    h = h + bnf(F.conv2d(y, t["blocks.0.0.conv_pw.weight"]), "blocks.0.0.bn2")  # same size in and out: timm skips around it
+    for si, (ci, co) in enumerate(chans[1:], start=1):
+        p, stride = f"blocks.{si}.0", [1, 2, 2, 2, 1, 2, 1][si]
+        y = F.relu6(bnf(F.conv2d(h, t[f"{p}.conv_pw.weight"]), f"{p}.bn1"))
+        y = F.relu6(bnf(F.conv2d(y, t[f"{p}.conv_dw.weight"], stride=stride, padding=1, groups=ci * 2), f"{p}.bn2"))
+        y = bnf(F.conv2d(y, t[f"{p}.conv_pwl.weight"]), f"{p}.bn3")
+        h = h + y if stride == 1 and ci == co else y
+    h = F.relu6(bnf(F.conv2d(h, t["conv_head.weight"]), "bn2")).mean((2, 3))
+    want = h @ t["classifier.weight"].T + t["classifier.bias"]
+    with torch.no_grad():
+        got = gm(x)
+    assert (want[0] - want[1]).abs().max() > 1e-2  # the two inputs really give different answers
+    assert torch.allclose(got, want, atol=1e-4)

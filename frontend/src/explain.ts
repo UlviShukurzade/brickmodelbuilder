@@ -72,6 +72,11 @@ export const EXPLAIN: Record<string, Explainer> = {
     why: ACTIVATION_WHY + ' ReLU is the simplest bend that works.',
     look: 'Compare with the brick above: all the blue is gone. Roughly half the numbers become exactly zero.',
   },
+  ReLU6: {
+    what: 'Like ReLU, negative numbers become zero, but it also stops at 6: nothing grows bigger than that.',
+    why: ACTIVATION_WHY + ' MobileNet uses it because small, capped numbers can be stored cheaply on phones without losing much.',
+    look: 'Like ReLU, the blue is gone. The brightest spots are cut off at 6.',
+  },
   GELU: {
     what: 'A smooth version of ReLU: large negative numbers become about zero, small ones are let through a little.',
     why: ACTIVATION_WHY + ' GELU is the usual choice in transformers like GPT.',
@@ -166,9 +171,19 @@ export const EXPLAIN: Record<string, Explainer> = {
     look: 'Before training the position numbers are tiny, so the output looks almost the same as the input.',
   },
   SequencePool: {
-    what: 'Averages (or takes the maximum of) all the positions, giving one list of numbers for the whole sequence.',
-    why: 'Turns a sequence into one summary that a classifier can use.',
+    what: 'Averages (or takes the maximum of) all the positions, giving one list of numbers for the whole sequence. Or keeps only the first position.',
+    why: 'Turns a sequence into one summary that a classifier can use. Models with a class token (BERT, ViT) keep the first position, where attention has gathered the meaning of the whole input.',
     look: 'The whole sequence above, summed up as one list.',
+  },
+  ToSequence: {
+    what: 'Turns maps into a sequence: every spot of the picture becomes one position, carrying one number from each map.',
+    why: 'This is how a vision transformer reads a photo: a filter cuts it into small squares, and each square becomes one "word" that attention can compare with all the others.',
+    look: 'Each row is one square of the photo, read left to right and top to bottom.',
+  },
+  ClassToken: {
+    what: 'Puts one extra learned position in front of the sequence. It starts the same for every input.',
+    why: 'It belongs to no part of the input, so attention can use it to gather what the whole input means. The answer is read from it at the end.',
+    look: 'The first row is the class token; the rest are the positions that came in.',
   },
 }
 
@@ -231,8 +246,15 @@ export function plainChange(
         i!.length === 2 ? ` This happens separately at each of the ${n(i![0])} positions, with the same weights.` : ''
       return `Each of the ${n(Number(p.out_features))} outputs is a weighted sum of all ${n(fin)} inputs: ${n(fin * Number(p.out_features))} weights${p.bias ? ` plus ${n(Number(p.out_features))} biases` : ''}.${each}`
     }
-    case 'Conv2d':
-      return `${n(Number(p.out_channels))} filters, each looking at ${p.kernel_size}×${p.kernel_size} patches across all ${n(i![0])} input map${i![0] === 1 ? '' : 's'}, make ${n(out[0])} new maps. ${sameSize ? `They keep the ${hw(out)} size.` : `The size goes from ${hw(i!)} to ${hw(out)}.`}`
+    case 'Conv2d': {
+      const size = sameSize ? `They keep the ${hw(out)} size.` : `The size goes from ${hw(i!)} to ${hw(out)}.`
+      const g = Number(p.groups ?? 1)
+      if (g > 1 && g === i![0])
+        return `${n(Number(p.out_channels))} filters of ${p.kernel_size}×${p.kernel_size}, each looking at only its own map (a depthwise conv): far fewer weights than mixing all ${n(i![0])} maps. ${size}`
+      if (g > 1)
+        return `${n(Number(p.out_channels))} filters of ${p.kernel_size}×${p.kernel_size} in ${g} groups; each group only looks at its own ${n(i![0] / g)} of the ${n(i![0])} maps. ${size}`
+      return `${n(Number(p.out_channels))} filters, each looking at ${p.kernel_size}×${p.kernel_size} patches across all ${n(i![0])} input map${i![0] === 1 ? '' : 's'}, make ${n(out[0])} new maps. ${size}`
+    }
     case 'Conv1d':
       return `${n(Number(p.out_channels))} filters slide a window of ${p.kernel_size} along the sequence of ${n(i![1])} steps.`
     case 'ConvTranspose2d':
@@ -249,12 +271,17 @@ export function plainChange(
     case 'Reshape':
       return `Rearranges the same ${n(total(out))} numbers from [${i!.join(', ')}] into [${out.join(', ')}].`
     case 'ReLU':
+    case 'ReLU6':
     case 'GELU':
     case 'SiLU':
     case 'Tanh':
     case 'Sigmoid':
     case 'LeakyReLU':
       return `Works on each of the ${n(total(out))} numbers on its own, so the shape doesn't change.`
+    case 'ToSequence':
+      return `Each of the ${n(i![1] * i![2])} spots of the ${hw(i!)} maps becomes one position, with its ${n(i![0])} numbers.`
+    case 'ClassToken':
+      return `Puts one learned position in front: ${n(i![0])} positions become ${n(out[0])}.`
     case 'Softmax':
       return `Turns each group of ${n(out[out.length - 1])} scores into probabilities that add up to 1.`
     case 'Dropout':
@@ -314,6 +341,7 @@ export function planeHint(brick: string, learned: boolean, place: 'first' | 'mid
         return `One square per answer. At every spot, the answer whose square is most orange wins, and that is exactly the guess map on the Output brick.${after}`
       return `Each unit adds up all the folds from the brick before it, each with its own weight. Adding folds together is how straight lines turn into corners, curves and rings.${after}`
     case 'ReLU':
+    case 'ReLU6':
     case 'LeakyReLU':
       return 'The blue side of each line is flattened to zero, so a line becomes a fold: flat on one side, rising on the other. Folds are what let the next bricks draw corners and curves. A unit that is dark everywhere is "dead".'
     case 'GELU':

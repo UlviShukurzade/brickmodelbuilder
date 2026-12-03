@@ -201,6 +201,18 @@ def _attention_hooks(module: nn.Module, sink: list):
     return handles
 
 
+def _patch_map(w: torch.Tensor) -> dict | None:
+    """A vision transformer (class token + a square grid of photo patches): where the class token
+    looks, as one small picture per head (uint8, each head scaled to its own strongest patch)."""
+    h, t, _ = w.shape
+    g = math.isqrt(t - 1)
+    if t < 5 or g * g != t - 1:
+        return None
+    row = w[:, 0, 1:].float().clamp(min=0).cpu()
+    row = row / (row.amax(1, keepdim=True) + 1e-12)
+    return {"grid": g, "heads": h, "data": _b64(np.round(row.numpy() * 255).astype(np.uint8))}
+
+
 def _attention_viz(w: torch.Tensor) -> dict:
     """[heads, T, T] attention weights (each row sums to 1) -> uint8 picture."""
     h, t, _ = w.shape
@@ -578,6 +590,10 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
             if sink:
                 w = sink[-1][0]
                 entry["attention"] = _attention_viz(w[:, :real, :real] if real else w)
+                if kind == "image":
+                    pm = _patch_map(w)
+                    if pm:
+                        entry["attention_map"] = pm
             nodes[s.node_id] = entry
 
     out_name = None

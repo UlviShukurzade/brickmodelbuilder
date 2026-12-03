@@ -9,13 +9,17 @@ A brick keeps those numbers for as long as it keeps its id and its size. Change 
 and only that brick starts fresh, from random numbers, while every other brick keeps what it
 learned: that is fine-tuning.
 
-Supported families: ResNet (image classifiers), GPT-2 (writes text) and DistilBERT (reads
-sentences). Any Hugging Face model of those families can be opened, within a size limit.
+Supported families: ResNet and MobileNetV2 (sort photos; Hugging Face and timm layouts), ViT and
+DeiT (transformers that read photos as patches), GPT-2 and GPT-Neo (write text), BERT and
+DistilBERT (read sentences). Any Hugging Face model of those families can be opened, within a size
+limit. When a model only offers the older .bin weights, Brick uses the .safetensors copy that
+Hugging Face's own converter bot offers on the model's page, if there is one.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import threading
@@ -35,20 +39,44 @@ CONVERTER = 1               # bump when the bricks a model is turned into change
 MAX_BYTES = 1_200_000_000   # bigger weights don't leave room on a laptop for the live pictures and training
 UA = {"User-Agent": "brick-model-builder"}
 
+# "small": quick on most laptops. "big": needs more memory and patience.
 FEATURED = [
+    {"repo": "edadaltocg/resnet18_cifar10", "name": "ResNet-18 (CIFAR-10)", "subtitle": "Sorts small photos",
+     "description": "Already trained on CIFAR-10, the photo set built into Brick, and right about 95% of the time. "
+                    "Look inside a model that works, without waiting for it to learn.", "size": "45 MB",
+     "family": "timm_resnet", "group": "small", "labels": "cifar10"},
+    {"repo": "timm/mobilenetv2_100.ra_in1k", "name": "MobileNetV2", "subtitle": "Sorts photos · made for phones",
+     "description": "Tells 1,000 kinds of things apart with 3.5 million numbers. It filters each map on its own "
+                    "first, which costs far less than mixing them all at once.", "size": "14 MB",
+     "family": "timm_mobilenetv2", "group": "small", "labels": "imagenet"},
+    {"repo": "facebook/deit-tiny-patch16-224", "name": "DeiT-tiny", "subtitle": "A transformer for photos · from Meta",
+     "description": "Cuts each photo into 196 small squares and reads them like words. See which squares it pays "
+                    "attention to.", "size": "23 MB", "family": "vit", "group": "small"},
+    {"repo": "roneneldan/TinyStories-8M", "name": "TinyStories-8M", "subtitle": "Writes stories",
+     "description": "A small model that learned only from simple children's stories, and writes them surprisingly "
+                    "well for its size.", "size": "112 MB", "family": "gpt_neo", "group": "small"},
+    {"repo": "roneneldan/TinyStories-1M", "name": "TinyStories-1M", "subtitle": "Writes stories · the tiniest",
+     "description": "The same idea with an eighth of the numbers. Compare it with the 8M one to see what size buys.",
+     "size": "49 MB", "family": "gpt_neo", "group": "small"},
+    {"repo": "philschmid/tiny-bert-sst2-distilled", "name": "Tiny BERT (sentiment)", "subtitle": "Reads sentences",
+     "description": "Tells positive reviews from negative ones with 4 million numbers, about 15 times fewer than "
+                    "DistilBERT.", "size": "18 MB", "family": "bert", "group": "small"},
     {"repo": "microsoft/resnet-18", "name": "ResNet-18", "subtitle": "Sorts photos · from Microsoft",
      "description": "Learned from 1.2 million photos to tell 1,000 kinds of things apart. See what its filters "
-                    "picked up, then teach it your own classes.", "size": "47 MB", "family": "resnet"},
+                    "picked up, then teach it your own classes.", "size": "47 MB", "family": "resnet", "group": "big"},
     {"repo": "openai-community/gpt2", "name": "GPT-2 small", "subtitle": "Writes text · from OpenAI",
      "description": "OpenAI's 2019 language model, trained on 8 million web pages. Watch it guess the next word, "
-                    "then train it further on your own text.", "size": "548 MB", "family": "gpt2"},
+                    "then train it further on your own text.", "size": "548 MB", "family": "gpt2", "group": "big"},
     {"repo": "distilbert/distilbert-base-uncased-finetuned-sst-2-english", "name": "DistilBERT (sentiment)",
      "subtitle": "Reads sentences · from Hugging Face",
      "description": "Trained to tell positive movie reviews from negative ones. See which words push it "
-                    "toward its answer.", "size": "268 MB", "family": "distilbert"},
+                    "toward its answer.", "size": "268 MB", "family": "distilbert", "group": "big"},
 ]
 
-FAMILIES = {"resnet": "ResNet", "gpt2": "GPT-2", "distilbert": "DistilBERT"}
+FAMILIES = {"resnet": "ResNet", "timm_resnet": "ResNet", "timm_mobilenetv2": "MobileNetV2", "vit": "ViT",
+            "gpt2": "GPT-2", "gpt_neo": "GPT-Neo", "distilbert": "DistilBERT", "bert": "BERT"}
+TEXT_FAMILIES = ("gpt2", "gpt_neo", "distilbert", "bert")
+CIFAR10 = ["airplane", "automobile", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck"]
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -96,7 +124,7 @@ def list_models() -> list[dict]:
         for p in sorted(MODELS_DIR.glob("*/model.json")):
             m = meta(p.parent.name)
             if m and m["key"] not in seen:
-                out.append({"repo": m["repo"], "key": m["key"], "name": m["name"], "family": m["family"],
+                out.append({"repo": m["repo"], "key": m["key"], "name": m["name"], "family": m["family"], "group": "other",
                             "subtitle": f"{FAMILIES[m['family']]} · opened before",
                             "description": m.get("description", ""), "size": _mb(m.get("bytes", 0)), "state": "ready"})
                 seen.add(m["key"])
@@ -104,7 +132,7 @@ def list_models() -> list[dict]:
         jobs = {k: dict(v) for k, v in _jobs.items()}
     for key, job in jobs.items():  # other models someone asked for: downloading, or why they couldn't be opened
         if key not in seen and job.get("repo"):
-            out.append({"repo": job["repo"], "key": key, "name": job["repo"].split("/")[-1], "family": "",
+            out.append({"repo": job["repo"], "key": key, "name": job["repo"].split("/")[-1], "family": "", "group": "other",
                         "subtitle": "From Hugging Face", "description": "", "size": _mb(job.get("total", 0)), **job})
     return out
 
@@ -147,20 +175,25 @@ def _job(repo: str, key: str) -> None:
                                  "(or it's private)."))
         family = _family(config)
         files = _files(repo)
+        rev, source = "main", None
         if "model.safetensors" not in files:
             if "model.safetensors.index.json" in files:
                 raise Unsupported("This model's weights are split into several files, which Brick can't open yet.")
-            raise Unsupported("This model has no .safetensors weights. Brick only opens .safetensors, because the "
-                              "older .bin format can run code when it's loaded.")
+            bot = _bot_copy(repo)
+            if not bot:
+                raise Unsupported("This model has no .safetensors weights. Brick only opens .safetensors, because the "
+                                  "older .bin format can run code when it's loaded.")
+            rev, files["model.safetensors"] = bot[0], bot[1]
+            source = f"the .safetensors copy Hugging Face's converter made ({bot[0].replace('refs/pr/', 'pull request #')})"
         size = files["model.safetensors"]
         if size > MAX_BYTES:
             raise Unsupported(f"This model is {size / 1e9:.1f} GB. Brick opens models up to {MAX_BYTES / 1e9:.1f} GB, "
                               "so there's room left to look inside it and train it on a laptop.")
         _set(key, state="downloading", total=size, done=0)
         weights = tmp / "model.safetensors"
-        _download(f"{HF}/{repo}/resolve/main/model.safetensors", weights, key)
-        extra = {}
-        if family in ("gpt2", "distilbert"):
+        _download(f"{HF}/{repo}/resolve/{rev.replace('/', '%2F')}/model.safetensors", weights, key)
+        extra = {"source": source, "labels": _featured_labels(repo)}
+        if family in TEXT_FAMILIES:
             extra["tokenizer"] = _fetch_tokenizer(repo, files, tmp, family)
         for name in ("preprocessor_config.json", "tokenizer_config.json"):
             if name in files:
@@ -190,6 +223,39 @@ def _files(repo: str) -> dict[str, int]:
     return {s["rfilename"]: int(s.get("size") or 0) for s in info.get("siblings", [])}
 
 
+def _bot_copy(repo: str) -> tuple[str, int] | None:
+    """Many models from before .safetensors only offer .bin weights. Hugging Face's converter bot then
+    opens a pull request on the model's page with a .safetensors copy: the newest one, if any."""
+    from urllib.parse import quote
+
+    prs = json.loads(_get(f"{HF}/api/models/{repo}/discussions?type=pull_request")).get("discussions", [])
+    for pr in sorted(prs, key=lambda d: -int(d.get("num", 0))):
+        if (pr.get("author") or {}).get("name") != "SFconvertbot" or pr.get("status") != "open":
+            continue
+        rev = f"refs/pr/{pr['num']}"
+        tree = json.loads(_get(f"{HF}/api/models/{repo}/tree/{quote(rev, safe='')}"))
+        size = next((int(t.get("size") or 0) for t in tree if t.get("path") == "model.safetensors"), 0)
+        if size:
+            return rev, size
+    return None
+
+
+def _featured_labels(repo: str):
+    f = next((f for f in FEATURED if f["repo"] == repo), None)
+    return (f or {}).get("labels")
+
+
+def _imagenet_labels() -> list[str]:
+    """ImageNet's 1,000 class names, for models whose config doesn't list them (timm's)."""
+    path = MODELS_DIR / "imagenet-labels.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    cfg = json.loads(_get(f"{HF}/microsoft/resnet-18/resolve/main/config.json"))
+    labels = _labels(cfg)
+    path.write_text(json.dumps(labels))
+    return labels
+
+
 def _download(url: str, dest: Path, key: str) -> None:
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
@@ -207,14 +273,15 @@ def _download(url: str, dest: Path, key: str) -> None:
 
 def _family(config: dict) -> str:
     t = config.get("model_type")
-    if t == "resnet":
-        return "resnet"
-    if t == "gpt2":
-        return "gpt2"
-    if t == "distilbert":
-        return "distilbert"
-    raise Unsupported(f"Brick can open ResNet, GPT-2 and DistilBERT models so far. This one is "
-                      f"'{t or 'unknown'}', which isn't one of them yet.")
+    if t in ("resnet", "gpt2", "gpt_neo", "distilbert", "bert", "vit"):
+        return t
+    arch = str(config.get("architecture") or "")  # models made with timm describe themselves this way
+    if not t and re.match(r"^resnet\d+$", arch):
+        return "timm_resnet"
+    if not t and arch.startswith("mobilenetv2_"):
+        return "timm_mobilenetv2"
+    raise Unsupported(f"Brick can open ResNet, MobileNetV2, ViT, GPT-2, GPT-Neo, BERT and DistilBERT models so far. "
+                      f"This one is '{t or arch or 'unknown'}', which isn't one of them yet.")
 
 
 def _fetch_tokenizer(repo: str, files: dict, tmp: Path, family: str) -> str:
@@ -227,13 +294,13 @@ def _fetch_tokenizer(repo: str, files: dict, tmp: Path, family: str) -> str:
             path.write_bytes(_get(f"{HF}/{repo}/resolve/main/{name}"))
             Tokenizer.from_file(str(path))  # make sure it reads
             return str(path)
-    if family == "gpt2" and "vocab.json" in files and "merges.txt" in files:
+    if family in ("gpt2", "gpt_neo") and "vocab.json" in files and "merges.txt" in files:
         from tokenizers import ByteLevelBPETokenizer
 
         (tmp / "vocab.json").write_bytes(_get(f"{HF}/{repo}/resolve/main/vocab.json"))
         (tmp / "merges.txt").write_bytes(_get(f"{HF}/{repo}/resolve/main/merges.txt"))
         tok = ByteLevelBPETokenizer(str(tmp / "vocab.json"), str(tmp / "merges.txt"))
-    elif family == "distilbert" and "vocab.txt" in files:
+    elif family in ("distilbert", "bert") and "vocab.txt" in files:
         from tokenizers import BertWordPieceTokenizer
 
         (tmp / "vocab.txt").write_bytes(_get(f"{HF}/{repo}/resolve/main/vocab.txt"))
@@ -300,19 +367,87 @@ def _bn(w: _Weights, prefix: str) -> dict:
     return out
 
 
+IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+COL, MAIN, SHORT = 860, 140, -280  # conv nets: one column per stage; a block's main path right of its skip connection
+
+
+def _conv(c: int, k: int, s: int, groups: int = 1) -> dict:
+    p = {"out_channels": c, "kernel_size": k, "stride": s, "padding": "same", "bias": False}
+    if groups != 1:
+        p["groups"] = groups
+    return p
+
+
+def _block(b: _Builder, tag: str, inp: str, x0: float, y: float, plan: list, skip, end_act: str | None):
+    """One block laid out down the page: Conv → Batch Norm (→ activation) for each step of `plan`
+    [(conv params, conv weights, batch norm weights, activation brick or None)], then the skip
+    connection: None (no skip), "same" (the block's input as it is) or (conv params, conv weights,
+    batch norm weights) when the input has to be resized to fit. Returns (last brick, y below it)."""
+    if isinstance(skip, tuple):
+        b.add(f"{tag}-skip-conv", "Conv2d", skip[0], x0 + SHORT, y, inp, skip[1])
+        skip_id = b.add(f"{tag}-skip-bn", "BatchNorm", {}, x0 + SHORT, y + STEP_Y, f"{tag}-skip-conv", skip[2])
+    else:
+        skip_id = inp if skip == "same" else None
+    x = x0 + MAIN if skip_id else x0
+    src = inp
+    for ci, (params, cw, bw, act) in enumerate(plan):
+        cid = b.add(f"{tag}-conv{ci + 1}", "Conv2d", params, x, y, src, cw)
+        y += STEP_Y
+        src = b.add(f"{tag}-bn{ci + 1}", "BatchNorm", {}, x, y, cid, bw)
+        y += STEP_Y
+        if act:
+            src = b.add(f"{tag}-{'relu' if act == 'ReLU' else 'act'}{ci + 1}", act, {}, x, y, src)
+            y += STEP_Y
+    if skip_id:
+        src = b.add(f"{tag}-add", "Add", {}, x0, y, [skip_id, src])
+        y += STEP_Y
+    if end_act:
+        src = b.add(f"{tag}-{'relu' if end_act == 'ReLU' else 'act'}", end_act, {}, x0, y, src)
+        y += STEP_Y
+    return src, y
+
+
+def _head_labels(config: dict, extra: dict, n: int) -> list[str] | None:
+    labels = _labels(config)
+    if not labels and extra.get("labels") == "cifar10":
+        labels = CIFAR10
+    if not labels and (extra.get("labels") == "imagenet" or n == 1000):
+        labels = _imagenet_labels()
+    if not labels or len(labels) != n:  # its answers have no names: keep what it learned, and number them
+        labels = [f"class {i + 1}" for i in range(n)]
+    return labels
+
+
+def _image_info(b: _Builder, size: int, mean, std, labels, train: dict | None = None) -> dict:
+    b.nodes[0]["params"]["shape"] = [3, size, size]
+    prepare = {"size": size, "mean": list(mean), "std": list(std)}
+    return {"kind": "image", "labels": labels, "prepare": prepare, "dataset": {"id": "cifar10", "prepare": prepare},
+            "training": train or {"epochs": 2, "batch_size": 32, "lr": 0.0003, "optimizer": "adamw", "scheduler": "cosine",
+                                  "augment": True},
+            "head": "classifier"}
+
+
+def _classifier(b: _Builder, src: str, x0: float, y: float, labels, weight, bias) -> None:
+    if labels and weight is not None:
+        b.add("classifier", "Linear", {"out_features": len(labels), "bias": True}, x0, y, src, {"weight": weight, "bias": bias})
+    else:  # no head to keep: a fresh one, to be fitted to the data
+        b.add("classifier", "Linear", {"out_features": 10, "bias": True}, x0, y, src)
+    b.add("output", "Output", {}, x0, y + STEP_Y, "classifier")
+
+
 def _resnet(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """ResNet as Hugging Face's transformers lays it out."""
     sizes, depths = config["hidden_sizes"], config["depths"]
     bottleneck = config.get("layer_type") == "bottleneck"
     stride_in_1x1 = bool(config.get("downsample_in_bottleneck"))
     emb = config.get("embedding_size", 64)
-    conv = lambda c, k, s: {"out_channels": c, "kernel_size": k, "stride": s, "padding": "same", "bias": False}  # noqa: E731
 
     # the stem: a big 7×7 filter, then max pool, each shrinking the picture by half
     pre = "embedder.embedder"
     y = 0
     b.add("input", "Input", {"shape": [3, 224, 224], "dtype": "float"}, 0, y)
     y += STEP_Y
-    b.add("stem-conv", "Conv2d", conv(emb, 7, 2), 0, y, "input", {"weight": w(f"{pre}.convolution.weight")})
+    b.add("stem-conv", "Conv2d", _conv(emb, 7, 2), 0, y, "input", {"weight": w(f"{pre}.convolution.weight")})
     y += STEP_Y
     b.add("stem-bn", "BatchNorm", {}, 0, y, "stem-conv", _bn(w, f"{pre}.normalization"))
     y += STEP_Y
@@ -321,70 +456,178 @@ def _resnet(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
     last = b.add("stem-pool", "MaxPool2d", {"kernel_size": 3, "stride": 2, "padding": 1}, 0, y, "stem-relu")
     top = y + STEP_Y
 
-    # four stages side by side; each block's main path sits right of its skip connection
-    COL, MAIN, SHORT = 860, 140, -280
     cin = emb
     for si, (cout, depth) in enumerate(zip(sizes, depths)):
-        x0 = si * COL
-        y = top
+        x0, y = si * COL, top
         for li in range(depth):
             stride = (2 if config.get("downsample_in_first_stage") else 1) if si == 0 and li == 0 else 2 if li == 0 else 1
             p = f"encoder.stages.{si}.layers.{li}"
-            tag = f"s{si + 1}b{li + 1}"
-            inp = last
-            # the skip connection: the block's input as it is, or resized to fit when the block changes size
-            if cin != cout or stride != 1:
-                b.add(f"{tag}-skip-conv", "Conv2d", conv(cout, 1, stride), x0 + SHORT, y, inp,
-                      {"weight": w(f"{p}.shortcut.convolution.weight")})
-                skip = b.add(f"{tag}-skip-bn", "BatchNorm", {}, x0 + SHORT, y + STEP_Y, f"{tag}-skip-conv",
-                             _bn(w, f"{p}.shortcut.normalization"))
-            else:
-                skip = inp
+            skip = ((_conv(cout, 1, stride), {"weight": w(f"{p}.shortcut.convolution.weight")}, _bn(w, f"{p}.shortcut.normalization"))
+                    if cin != cout or stride != 1 else "same")
             if bottleneck:
                 mid = cout // config.get("reduction", 4)
-                plan = [(mid, 1, stride if stride_in_1x1 else 1), (mid, 3, 1 if stride_in_1x1 else stride), (cout, 1, 1)]
+                steps = [(mid, 1, stride if stride_in_1x1 else 1), (mid, 3, 1 if stride_in_1x1 else stride), (cout, 1, 1)]
             else:
-                plan = [(cout, 3, stride), (cout, 3, 1)]
-            src = inp
-            for ci, (c, k, s) in enumerate(plan):
-                cid = b.add(f"{tag}-conv{ci + 1}", "Conv2d", conv(c, k, s), x0 + MAIN, y, src,
-                            {"weight": w(f"{p}.layer.{ci}.convolution.weight")})
-                y += STEP_Y
-                src = b.add(f"{tag}-bn{ci + 1}", "BatchNorm", {}, x0 + MAIN, y, cid, _bn(w, f"{p}.layer.{ci}.normalization"))
-                y += STEP_Y
-                if ci < len(plan) - 1:
-                    src = b.add(f"{tag}-relu{ci + 1}", "ReLU", {}, x0 + MAIN, y, src)
-                    y += STEP_Y
-            add = b.add(f"{tag}-add", "Add", {}, x0, y, [skip, src])
-            y += STEP_Y
-            last = b.add(f"{tag}-relu", "ReLU", {}, x0, y, add)
-            y += STEP_Y
+                steps = [(cout, 3, stride), (cout, 3, 1)]
+            plan = [(_conv(c, k, s), {"weight": w(f"{p}.layer.{ci}.convolution.weight")}, _bn(w, f"{p}.layer.{ci}.normalization"),
+                     "ReLU" if ci < len(steps) - 1 else None) for ci, (c, k, s) in enumerate(steps)]
+            last, y = _block(b, f"s{si + 1}b{li + 1}", last, x0, y, plan, skip, "ReLU")
             cin = cout
-        if si < len(sizes) - 1:
-            continue
-        b.add("pool", "GlobalAvgPool", {}, x0, y, last)
-        y += STEP_Y
-        labels = _labels(config)
-        if labels and w.has("classifier.1.weight"):
-            b.add("classifier", "Linear", {"out_features": len(labels), "bias": True}, x0, y, "pool",
-                  {"weight": w("classifier.1.weight"), "bias": w("classifier.1.bias")})
-        else:
-            labels = None
-            b.add("classifier", "Linear", {"out_features": 10, "bias": True}, x0, y, "pool")
-        b.add("output", "Output", {}, x0, y + STEP_Y, "classifier")
+    b.add("pool", "GlobalAvgPool", {}, x0, y, last)
+    labels = _head_labels(config, extra, len(_labels(config) or [])) if w.has("classifier.1.weight") else None
+    _classifier(b, "pool", x0, y + STEP_Y, labels, w("classifier.1.weight") if labels else None,
+                w("classifier.1.bias") if labels else None)
 
     pp = extra.get("preprocessor_config.json") or {}
     size = pp.get("size", 224)
     size = size.get("shortest_edge", 224) if isinstance(size, dict) else int(size)
-    mean = pp.get("image_mean") or [0.485, 0.456, 0.406]
-    std = pp.get("image_std") or [0.229, 0.224, 0.225]
-    b.nodes[0]["params"]["shape"] = [3, size, size]
-    prepare = {"size": size, "mean": mean, "std": std}
-    return {"kind": "image", "labels": labels, "prepare": prepare,
-            "dataset": {"id": "cifar10", "prepare": prepare},
-            "training": {"epochs": 2, "batch_size": 32, "lr": 0.0003, "optimizer": "adamw", "scheduler": "cosine",
-                         "augment": True},
-            "head": "classifier"}
+    return _image_info(b, size, pp.get("image_mean") or IMAGENET_MEAN, pp.get("image_std") or IMAGENET_STD, labels)
+
+
+def _timm_cfg(config: dict) -> tuple[int, list, list]:
+    pc = config.get("pretrained_cfg") or {}
+    size = (config.get("input_size") or pc.get("input_size") or [3, 224, 224])[-1]
+    return int(size), config.get("mean") or pc.get("mean") or IMAGENET_MEAN, config.get("std") or pc.get("std") or IMAGENET_STD
+
+
+def _timm_resnet(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """ResNet as timm (and torchvision) lay it out. A 3×3 first filter means a version for small photos
+    (CIFAR): no shrinking at the start, so 32×32 pictures keep their detail."""
+    size, mean, std = _timm_cfg(config)
+    if w.has("layer2.0.downsample.2.weight"):
+        raise Unsupported("This ResNet variant (with average pooling in its skip connections) isn't supported yet.")
+    stem = w("conv1.weight")
+    k, emb = stem.shape[-1], stem.shape[0]
+    small = k == 3
+    b.add("input", "Input", {"shape": [3, size, size], "dtype": "float"}, 0, 0)
+    y = STEP_Y
+    b.add("stem-conv", "Conv2d", _conv(emb, k, 1 if small else 2), 0, y, "input", {"weight": stem})
+    b.add("stem-bn", "BatchNorm", {}, 0, y := y + STEP_Y, "stem-conv", _bn(w, "bn1"))
+    last = b.add("stem-relu", "ReLU", {}, 0, y := y + STEP_Y, "stem-bn")
+    if not small:
+        last = b.add("stem-pool", "MaxPool2d", {"kernel_size": 3, "stride": 2, "padding": 1}, 0, y := y + STEP_Y, last)
+    top = y + STEP_Y
+    si = 1
+    while w.has(f"layer{si}.0.conv1.weight"):
+        x0, y = (si - 1) * COL, top
+        li = 0
+        while w.has(f"layer{si}.{li}.conv1.weight"):
+            p = f"layer{si}.{li}"
+            stride = 2 if si > 1 and li == 0 else 1
+            convs = [w(f"{p}.conv{j}.weight") for j in (1, 2, 3) if w.has(f"{p}.conv{j}.weight")]
+            at = 1 if len(convs) == 3 else 0  # bottleneck blocks shrink in their 3×3 filter, basic ones in the first
+            plan = [(_conv(c.shape[0], c.shape[-1], stride if j == at else 1), {"weight": c}, _bn(w, f"{p}.bn{j + 1}"),
+                     "ReLU" if j < len(convs) - 1 else None) for j, c in enumerate(convs)]
+            ds = f"{p}.downsample"
+            skip = ((_conv(convs[-1].shape[0], 1, stride), {"weight": w(f"{ds}.0.weight")}, _bn(w, f"{ds}.1"))
+                    if w.has(f"{ds}.0.weight") else "same")
+            last, y = _block(b, f"s{si}b{li + 1}", last, x0, y, plan, skip, "ReLU")
+            li += 1
+        si += 1
+    b.add("pool", "GlobalAvgPool", {}, x0, y, last)
+    n = w("fc.weight").shape[0]
+    labels = _head_labels(config, extra, n)
+    _classifier(b, "pool", x0, y + STEP_Y, labels, w("fc.weight"), w("fc.bias"))
+    train = {"epochs": 2, "batch_size": 64, "lr": 0.0001, "optimizer": "adamw", "scheduler": "cosine", "augment": True}
+    return _image_info(b, size, mean, std, labels, train if small else None)
+
+
+MOBILENET_STRIDES = [1, 2, 2, 2, 1, 2, 1]  # MobileNetV2's seven stages: the first block of each shrinks by this
+
+
+def _timm_mobilenetv2(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """MobileNetV2 as timm lays it out. Each block widens the maps (1×1 filters), filters every map on
+    its own (a 3×3 depthwise conv), then narrows them again; a skip connection joins blocks of one size."""
+    size, mean, std = _timm_cfg(config)
+    stages = 0
+    while w.has(f"blocks.{stages}.0.conv_dw.weight"):
+        stages += 1
+    if stages != len(MOBILENET_STRIDES):
+        raise Unsupported("This MobileNet has an unusual number of stages, which Brick doesn't know yet.")
+    stem = w("conv_stem.weight")
+    b.add("input", "Input", {"shape": [3, size, size], "dtype": "float"}, 0, 0)
+    b.add("stem-conv", "Conv2d", _conv(stem.shape[0], stem.shape[-1], 2), 0, STEP_Y, "input", {"weight": stem})
+    b.add("stem-bn", "BatchNorm", {}, 0, 2 * STEP_Y, "stem-conv", _bn(w, "bn1"))
+    last = b.add("stem-act", "ReLU6", {}, 0, 3 * STEP_Y, "stem-bn")
+    top, col = 4 * STEP_Y, 600
+    cin = stem.shape[0]
+    for si in range(stages):
+        x0, y = si * col, top
+        li = 0
+        while w.has(f"blocks.{si}.{li}.conv_dw.weight"):
+            p = f"blocks.{si}.{li}"
+            stride = MOBILENET_STRIDES[si] if li == 0 else 1
+            dw = w(f"{p}.conv_dw.weight")
+            if w.has(f"{p}.conv_pwl.weight"):  # widen, filter each map, narrow
+                pw, pwl = w(f"{p}.conv_pw.weight"), w(f"{p}.conv_pwl.weight")
+                mid, cout = pw.shape[0], pwl.shape[0]
+                plan = [(_conv(mid, 1, 1), {"weight": pw}, _bn(w, f"{p}.bn1"), "ReLU6"),
+                        (_conv(mid, dw.shape[-1], stride, groups=mid), {"weight": dw}, _bn(w, f"{p}.bn2"), "ReLU6"),
+                        (_conv(cout, 1, 1), {"weight": pwl}, _bn(w, f"{p}.bn3"), None)]
+            else:  # the first block: filter each map, then mix them
+                pw = w(f"{p}.conv_pw.weight")
+                cout = pw.shape[0]
+                plan = [(_conv(cin, dw.shape[-1], stride, groups=cin), {"weight": dw}, _bn(w, f"{p}.bn1"), "ReLU6"),
+                        (_conv(cout, 1, 1), {"weight": pw}, _bn(w, f"{p}.bn2"), None)]
+            last, y = _block(b, f"s{si + 1}b{li + 1}", last, x0, y, plan, "same" if stride == 1 and cin == cout else None, None)
+            cin = cout
+            li += 1
+    head = w("conv_head.weight")
+    b.add("head-conv", "Conv2d", _conv(head.shape[0], 1, 1), x0, y, last, {"weight": head})
+    b.add("head-bn", "BatchNorm", {}, x0, y := y + STEP_Y, "head-conv", _bn(w, "bn2"))
+    b.add("head-act", "ReLU6", {}, x0, y := y + STEP_Y, "head-bn")
+    b.add("pool", "GlobalAvgPool", {}, x0, y := y + STEP_Y, "head-act")
+    b.add("drop", "Dropout", {"p": 0.2}, x0, y := y + STEP_Y, "pool")
+    n = w("classifier.weight").shape[0]
+    labels = _head_labels(config, extra, n)
+    _classifier(b, "drop", x0, y + STEP_Y, labels, w("classifier.weight"), w("classifier.bias"))
+    return _image_info(b, size, mean, std, labels)
+
+
+def _vit(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """A vision transformer (ViT, DeiT): the photo is cut into squares, each square becomes one
+    position, a class token is put in front, and the answer is read from it at the end."""
+    d, heads, n, ff = config["hidden_size"], config["num_attention_heads"], config["num_hidden_layers"], config["intermediate_size"]
+    patch, size = config.get("patch_size", 16), config.get("image_size", 224)
+    act = config.get("hidden_act", "gelu")
+    act = act if act in ("gelu", "relu") else "gelu"
+    drop = float(config.get("hidden_dropout_prob", 0.0))
+    e = "embeddings"
+    pos = w(f"{e}.position_embeddings")
+    y = 0
+    b.add("input", "Input", {"shape": [3, size, size], "dtype": "float"}, 0, y)
+    b.add("patches", "Conv2d", {"out_channels": d, "kernel_size": patch, "stride": patch, "padding": "valid", "bias": True},
+          0, y := y + STEP_Y, "input",
+          {"weight": w(f"{e}.patch_embeddings.projection.weight"), "bias": w(f"{e}.patch_embeddings.projection.bias")})
+    b.add("to-positions", "ToSequence", {}, 0, y := y + STEP_Y, "patches")
+    b.add("class-token", "ClassToken", {}, 0, y := y + STEP_Y, "to-positions", {"token": w(f"{e}.cls_token")})
+    last = b.add("positions", "PositionalEmbedding", {"max_len": int(pos.shape[1])}, 0, y := y + STEP_Y, "class-token",
+                 {"pos": pos})
+    for i in range(n):
+        p = f"encoder.layer.{i}"
+        lin = lambda name: (w(f"{p}.{name}.weight"), w(f"{p}.{name}.bias"))  # noqa: E731
+        (qw, qb), (kw, kb), (vw, vb) = (lin(f"attention.attention.{x}") for x in ("query", "key", "value"))
+        ow, ob = lin("attention.output.dense")
+        w1, b1 = lin("intermediate.dense")
+        w2, b2 = lin("output.dense")
+        n1w, n1b = lin("layernorm_before")
+        n2w, n2b = lin("layernorm_after")
+        last = b.add(f"block{i + 1}", "TransformerBlock",
+                     {"nhead": heads, "dim_feedforward": ff, "dropout": drop, "causal": False, "norm_first": True,
+                      "activation": act}, 0, y := y + STEP_Y, last,
+                     {"self_attn.in_proj_weight": torch.cat([qw, kw, vw]), "self_attn.in_proj_bias": torch.cat([qb, kb, vb]),
+                      "self_attn.out_proj.weight": ow, "self_attn.out_proj.bias": ob,
+                      "linear1.weight": w1, "linear1.bias": b1, "linear2.weight": w2, "linear2.bias": b2,
+                      "norm1.weight": n1w, "norm1.bias": n1b, "norm2.weight": n2w, "norm2.bias": n2b})
+    b.add("norm", "LayerNorm", {}, 0, y := y + STEP_Y, last, {"weight": w("layernorm.weight"), "bias": w("layernorm.bias")})
+    b.add("first", "SequencePool", {"mode": "first"}, 0, y := y + STEP_Y, "norm")
+    has = w.has("classifier.weight")
+    labels = _head_labels(config, extra, w("classifier.weight").shape[0]) if has else None
+    _classifier(b, "first", 0, y + STEP_Y, labels, w("classifier.weight") if has else None, w("classifier.bias") if has else None)
+    pp = extra.get("preprocessor_config.json") or {}
+    return _image_info(b, size, pp.get("image_mean") or IMAGENET_MEAN, pp.get("image_std") or IMAGENET_STD, labels,
+                       {"epochs": 2, "batch_size": 32, "lr": 0.0001, "optimizer": "adamw", "scheduler": "cosine",
+                        "augment": True})
 
 
 def _labels(config: dict) -> list[str] | None:
@@ -483,8 +726,115 @@ def _distilbert(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
             "head": "classifier"}
 
 
-CONVERTERS = {"resnet": (_resnet, ("resnet.", "")), "gpt2": (_gpt2, ("transformer.", "")),
-              "distilbert": (_distilbert, ("distilbert.", ""))}
+def _gpt_neo(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """GPT-Neo (e.g. the TinyStories models): GPT-2's design, with two differences. It doesn't scale its
+    attention scores down, so its query numbers are scaled up instead (the same result in Brick's
+    attention); and every other block only looks back 256 positions, which changes nothing while the
+    model reads at most 256 at a time."""
+    d, heads, n = config["hidden_size"], config["num_heads"], config["num_layers"]
+    vocab, npos = config["vocab_size"], config.get("max_position_embeddings", 2048)
+    ff = config.get("intermediate_size") or 4 * d
+    act = {"gelu_new": "gelu_tanh", "gelu_pytorch_tanh": "gelu_tanh", "gelu": "gelu", "relu": "relu"}.get(
+        config.get("activation_function", "gelu_new"), "gelu_tanh")
+    scale = math.sqrt(d // heads)
+    ctx = 64
+    y = 0
+    b.add("input", "Input", {"shape": [ctx], "dtype": "long"}, 0, y)
+    b.add("wte", "Embedding", {"num_embeddings": vocab, "embedding_dim": d}, 0, y := y + STEP_Y, "input",
+          {"weight": w("wte.weight")})
+    b.add("wpe", "PositionalEmbedding", {"max_len": npos}, 0, y := y + STEP_Y, "wte", {"pos": w("wpe.weight")[None]})
+    last = b.add("drop", "Dropout", {"p": float(config.get("embed_dropout", 0.0))}, 0, y := y + STEP_Y, "wpe")
+    for i in range(n):
+        p = f"h.{i}"
+        a = f"{p}.attn.attention"
+        q, k, v = (w(f"{a}.{x}_proj.weight") for x in ("q", "k", "v"))
+        last = b.add(f"block{i + 1}", "TransformerBlock",
+                     {"nhead": heads, "dim_feedforward": ff, "dropout": float(config.get("resid_dropout", 0.0)),
+                      "causal": True, "norm_first": True, "activation": act}, 0, y := y + STEP_Y, last,
+                     {"self_attn.in_proj_weight": torch.cat([q * scale, k, v]), "self_attn.in_proj_bias": torch.zeros(3 * d),
+                      "self_attn.out_proj.weight": w(f"{a}.out_proj.weight"), "self_attn.out_proj.bias": w(f"{a}.out_proj.bias"),
+                      "linear1.weight": w(f"{p}.mlp.c_fc.weight"), "linear1.bias": w(f"{p}.mlp.c_fc.bias"),
+                      "linear2.weight": w(f"{p}.mlp.c_proj.weight"), "linear2.bias": w(f"{p}.mlp.c_proj.bias"),
+                      "norm1.weight": w(f"{p}.ln_1.weight"), "norm1.bias": w(f"{p}.ln_1.bias"),
+                      "norm2.weight": w(f"{p}.ln_2.weight"), "norm2.bias": w(f"{p}.ln_2.bias")})
+    b.add("ln_f", "LayerNorm", {}, 0, y := y + STEP_Y, last, {"weight": w("ln_f.weight"), "bias": w("ln_f.bias")})
+    head = w("lm_head.weight") if w.has("lm_head.weight") else w("wte.weight")
+    b.add("lm_head", "Linear", {"out_features": vocab, "bias": False}, 0, y := y + STEP_Y, "ln_f", {"weight": head})
+    b.add("output", "Output", {}, 0, y + STEP_Y, "lm_head")
+    return {"kind": "text", "labels": None, "context_max": min(npos, int(config.get("window_size") or npos)),
+            "dataset": {"id": "stories", "context": ctx},
+            "training": {"epochs": 1, "batch_size": 32, "lr": 0.0003, "optimizer": "adamw", "scheduler": "cosine",
+                         "clip_grad": 1.0},
+            "head": "lm_head"}
+
+
+def _ln(w: _Weights, prefix: str) -> dict:
+    """Layer Norm numbers, named weight/bias (or gamma/beta in older checkpoints)."""
+    if w.has(f"{prefix}.weight"):
+        return {"weight": w(f"{prefix}.weight"), "bias": w(f"{prefix}.bias")}
+    return {"weight": w(f"{prefix}.gamma"), "bias": w(f"{prefix}.beta")}
+
+
+def _bert(b: _Builder, config: dict, w: _Weights, extra: dict) -> dict:
+    """BERT: DistilBERT's design plus two things. Each token also gets a "which sentence" vector; with one
+    sentence it's always the same one, so it's added into the position numbers. And the first token
+    passes through one more Linear and Tanh (the "pooler") before the answer."""
+    d, heads, n, ff = config["hidden_size"], config["num_attention_heads"], config["num_hidden_layers"], config["intermediate_size"]
+    vocab, npos = config["vocab_size"], config.get("max_position_embeddings", 512)
+    drop = float(config.get("hidden_dropout_prob", 0.1))
+    act = config.get("hidden_act", "gelu")
+    act = act if act in ("gelu", "relu") else "gelu"
+    ctx = 64
+    e = "embeddings"
+    pos = w(f"{e}.position_embeddings.weight")
+    if w.has(f"{e}.token_type_embeddings.weight"):
+        pos = pos + w(f"{e}.token_type_embeddings.weight")[0]
+    y = 0
+    b.add("input", "Input", {"shape": [ctx], "dtype": "long"}, 0, y)
+    b.add("tokens", "Embedding", {"num_embeddings": vocab, "embedding_dim": d}, 0, y := y + STEP_Y, "input",
+          {"weight": w(f"{e}.word_embeddings.weight")})
+    b.add("positions", "PositionalEmbedding", {"max_len": npos}, 0, y := y + STEP_Y, "tokens", {"pos": pos[None]})
+    b.add("emb-norm", "LayerNorm", {}, 0, y := y + STEP_Y, "positions", _ln(w, f"{e}.LayerNorm"))
+    last = b.add("emb-drop", "Dropout", {"p": drop}, 0, y := y + STEP_Y, "emb-norm")
+    for i in range(n):
+        p = f"encoder.layer.{i}"
+        lin = lambda name: (w(f"{p}.{name}.weight"), w(f"{p}.{name}.bias"))  # noqa: E731
+        (qw, qb), (kw, kb), (vw, vb) = (lin(f"attention.self.{x}") for x in ("query", "key", "value"))
+        ow, ob = lin("attention.output.dense")
+        w1, b1 = lin("intermediate.dense")
+        w2, b2 = lin("output.dense")
+        n1, n2 = _ln(w, f"{p}.attention.output.LayerNorm"), _ln(w, f"{p}.output.LayerNorm")
+        last = b.add(f"block{i + 1}", "TransformerBlock",
+                     {"nhead": heads, "dim_feedforward": ff, "dropout": drop, "causal": False, "norm_first": False,
+                      "activation": act}, 0, y := y + STEP_Y, last,
+                     {"self_attn.in_proj_weight": torch.cat([qw, kw, vw]), "self_attn.in_proj_bias": torch.cat([qb, kb, vb]),
+                      "self_attn.out_proj.weight": ow, "self_attn.out_proj.bias": ob,
+                      "linear1.weight": w1, "linear1.bias": b1, "linear2.weight": w2, "linear2.bias": b2,
+                      "norm1.weight": n1["weight"], "norm1.bias": n1["bias"], "norm2.weight": n2["weight"], "norm2.bias": n2["bias"]})
+    b.add("first", "SequencePool", {"mode": "first"}, 0, y := y + STEP_Y, last)
+    pooled = w.has("pooler.dense.weight")
+    b.add("pooler", "Linear", {"out_features": d, "bias": True}, 0, y := y + STEP_Y, "first",
+          {"weight": w("pooler.dense.weight"), "bias": w("pooler.dense.bias")} if pooled else None)
+    b.add("tanh", "Tanh", {}, 0, y := y + STEP_Y, "pooler")
+    b.add("head-drop", "Dropout", {"p": float(config.get("classifier_dropout") or drop)}, 0, y := y + STEP_Y, "tanh")
+    has = w.has("classifier.weight")
+    labels = _labels(config) if has else None
+    if labels and len(labels) != w("classifier.weight").shape[0]:
+        labels = None
+    b.add("classifier", "Linear", {"out_features": len(labels) if labels else 2, "bias": True}, 0, y := y + STEP_Y,
+          "head-drop", {"weight": w("classifier.weight"), "bias": w("classifier.bias")} if labels else None)
+    b.add("output", "Output", {}, 0, y + STEP_Y, "classifier")
+    return {"kind": "sentences", "labels": labels,
+            "dataset": {"id": "reviews", "context": ctx},
+            "training": {"epochs": 2, "batch_size": 32, "lr": 0.0001, "optimizer": "adamw", "scheduler": "cosine",
+                         "clip_grad": 1.0},
+            "head": "classifier"}
+
+
+CONVERTERS = {"resnet": (_resnet, ("resnet.", "")), "timm_resnet": (_timm_resnet, ("",)),
+              "timm_mobilenetv2": (_timm_mobilenetv2, ("",)), "vit": (_vit, ("vit.", "")),
+              "gpt2": (_gpt2, ("transformer.", "")), "gpt_neo": (_gpt_neo, ("transformer.", "")),
+              "distilbert": (_distilbert, ("distilbert.", "")), "bert": (_bert, ("bert.", ""))}
 
 
 def _convert(repo: str, key: str, family: str, config: dict, weights: Path, extra: dict, size: int) -> None:
@@ -502,7 +852,7 @@ def _convert(repo: str, key: str, family: str, config: dict, weights: Path, extr
     featured = next((f for f in FEATURED if f["repo"] == repo), None)
     name = featured["name"] if featured else repo.split("/")[-1]
     m = {"key": key, "repo": repo, "name": name, "family": family, "converter": CONVERTER, "bytes": size,
-         "description": featured["description"] if featured else "",
+         "description": featured["description"] if featured else "", "source": extra.get("source"),
          "params": int(sum(t.numel() for k, t in b.tensors.items() if t.is_floating_point() and "running_" not in k)),
          "opened": time.time(), "graph": b.graph(), **info}
     (out / "model.json").write_text(json.dumps(m))

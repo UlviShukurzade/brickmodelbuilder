@@ -5,6 +5,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AttentionViz,
+  PatchMapViz,
   EmbeddingViz,
   FiltersViz,
   GridViz,
@@ -444,6 +445,59 @@ export function attentionWeights(att: AttentionViz, head: number | 'avg', i: num
 function AttentionThumb({ att }: { att: AttentionViz }) {
   const paint = useMemo(() => attentionPainter(att, 'avg'), [att])
   return <Pixels w={att.size} h={att.size} cssW={44} cssH={44} paint={paint} title="Attention: who looks at whom" />
+}
+
+/** A vision transformer: where its class token looks, drawn over the photo. Brighter squares get more attention. */
+export function PatchAttention({ map, ex }: { map: PatchMapViz; ex: PreviewExample }) {
+  const [head, setHead] = useState<number | 'avg'>('avg')
+  const g = map.grid
+  const paint = useMemo<Painter>(() => {
+    const b = bytes(map)
+    const raw = bytes(ex)
+    const ch = ex.channels ?? 1
+    const ew = ex.w ?? 1
+    const eh = ex.h ?? 1
+    const cell = new Float32Array(g * g)
+    for (let i = 0; i < g * g; i++) {
+      if (head === 'avg') {
+        let v = 0
+        for (let h = 0; h < map.heads; h++) v += b[h * g * g + i]
+        cell[i] = v / map.heads
+      } else cell[i] = b[head * g * g + i]
+    }
+    const peak = Math.max(...cell) || 1
+    const GLOW: RGB = [255, 150, 60]
+    return (px, w, h) => {
+      for (let y = 0; y < h; y++)
+        for (let x = 0; x < w; x++) {
+          const e = Math.floor((y * eh) / h) * ew + Math.floor((x * ew) / w)
+          let gray = 0
+          for (let c = 0; c < ch; c++) gray += raw[e * ch + c]
+          gray /= ch * 255
+          const a = cell[Math.floor((y * g) / h) * g + Math.floor((x * g) / w)] / peak
+          const base: RGB = [gray * 120 + 14, gray * 120 + 16, gray * 120 + 22]
+          const c = mix(base, GLOW, a ** 1.5 * 0.9)
+          px.set([c[0], c[1], c[2], 255], (y * w + x) * 4)
+        }
+    }
+  }, [map, ex, head, g])
+  return (
+    <div className="patch-att">
+      <Pixels w={g * 8} h={g * 8} cssW={196} cssH={196} paint={paint} title="Where the class token looks" />
+      {map.heads > 1 && (
+        <div className="segmented small">
+          <button className={head === 'avg' ? 'active' : ''} onClick={() => setHead('avg')}>
+            all heads
+          </button>
+          {Array.from({ length: map.heads }, (_, h) => (
+            <button key={h} className={head === h ? 'active' : ''} onClick={() => setHead(h)}>
+              {h + 1}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function AttentionView({ att, tokens }: { att: AttentionViz; tokens?: string[] | null }) {

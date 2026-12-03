@@ -132,6 +132,7 @@ export type HubModel = {
   description: string
   size: string
   state: 'none' | 'checking' | 'downloading' | 'converting' | 'ready' | 'error'
+  group?: 'small' | 'big' | 'other' // small: quick on most laptops; big: needs more memory and patience
   done?: number
   total?: number
   error?: string
@@ -270,6 +271,8 @@ export type TokensViz = { kind: 'tokens'; tokens: string[]; ids: number[] }
 export type Viz = MapsViz | GridViz | VectorViz | SeriesViz | TokensViz
 
 export type AttentionViz = { heads: number; size: number; size_total: number; data: string } // uint8, weight × 255
+/** A vision transformer: where its class token looks, one grid × grid picture per head (uint8, each head scaled to its max). */
+export type PatchMapViz = { grid: number; heads: number; data: string }
 
 export type PreviewPrediction =
   | { kind: 'probs'; labels: string[]; probs: number[]; target: number; chance: number } // target -1: typed, no known answer
@@ -295,6 +298,7 @@ export type PreviewNode = {
   stats?: TensorStats
   viz?: Viz
   attention?: AttentionViz
+  attention_map?: PatchMapViz
   prediction?: PreviewPrediction | null
   why?: WhyViz | null // Output: what pushed the model toward its guess
   plane?: MapsViz // 2-D data: what each unit outputs at every spot of the plane

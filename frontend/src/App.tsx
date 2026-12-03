@@ -147,6 +147,16 @@ function TemplateGallery({ onClose, closable }: { onClose: () => void; closable:
   )
 }
 
+const FAMILY_ICON: Record<string, string> = {
+  resnet: '▦',
+  timm_resnet: '▦',
+  timm_mobilenetv2: '▤',
+  vit: '◫',
+  gpt2: '✎',
+  gpt_neo: '✎',
+  distilbert: '❝',
+  bert: '❝',
+}
 const busyState = (m: HubModel) => m.state === 'checking' || m.state === 'downloading' || m.state === 'converting'
 const mb = (n?: number) => `${Math.round((n ?? 0) / 1e6).toLocaleString()} MB`
 
@@ -189,6 +199,46 @@ function ModelGallery({ onOpened }: { onOpened: () => void }) {
     }
   }
 
+  const card = (m: HubModel) => (
+    <div key={m.key} className={`tpl model-card ${m.state}`}>
+      <div className="model-icon" aria-hidden>
+        {FAMILY_ICON[m.family] ?? '⬇'}
+      </div>
+      <div className="tpl-info">
+        <div className="tpl-name">{m.name}</div>
+        <div className="tpl-sub">{m.subtitle}</div>
+        {m.description && <div className="tpl-desc">{m.description}</div>}
+        <div className="model-action">
+          {m.state === 'ready' ? (
+            <button className="btn small primary" onClick={() => open(m)} disabled={!!opening}>
+              {opening === m.key ? <Spinner /> : 'Open'}
+            </button>
+          ) : busyState(m) ? (
+            <div className="model-progress">
+              <div className="bar">
+                <span style={{ width: `${m.total ? Math.round(((m.done ?? 0) / m.total) * 100) : m.state === 'converting' ? 100 : 4}%` }} />
+              </div>
+              <span>
+                {m.state === 'checking'
+                  ? 'Checking the model…'
+                  : m.state === 'converting'
+                    ? 'Turning it into bricks…'
+                    : `Downloading ${mb(m.done)} of ${mb(m.total)}`}
+              </span>
+            </div>
+          ) : (
+            <>
+              {m.state === 'error' && <div className="model-error">{m.error}</div>}
+              <button className="btn small" onClick={() => download(m.repo)}>
+                {m.state === 'error' ? 'Try again' : `Download${m.size ? ` (${m.size})` : ''}`}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+
   return (
     <>
       <div className="section-title">Or look inside a trained model</div>
@@ -196,47 +246,22 @@ function ModelGallery({ onOpened }: { onOpened: () => void }) {
         Download a model someone else trained from Hugging Face. Brick lays it out as bricks, with everything it learned, so you can see
         what each part does to your example. Then teach it something new.
       </p>
-      <div className="tpl-grid">
-        {models?.map((m) => (
-          <div key={m.key} className={`tpl model-card ${m.state}`}>
-            <div className="model-icon" aria-hidden>
-              {m.family === 'resnet' ? '▦' : m.family === 'gpt2' ? '✎' : m.family === 'distilbert' ? '❝' : '⬇'}
-            </div>
-            <div className="tpl-info">
-              <div className="tpl-name">{m.name}</div>
-              <div className="tpl-sub">{m.subtitle}</div>
-              {m.description && <div className="tpl-desc">{m.description}</div>}
-              <div className="model-action">
-                {m.state === 'ready' ? (
-                  <button className="btn small primary" onClick={() => open(m)} disabled={!!opening}>
-                    {opening === m.key ? <Spinner /> : 'Open'}
-                  </button>
-                ) : busyState(m) ? (
-                  <div className="model-progress">
-                    <div className="bar">
-                      <span style={{ width: `${m.total ? Math.round(((m.done ?? 0) / m.total) * 100) : m.state === 'converting' ? 100 : 4}%` }} />
-                    </div>
-                    <span>
-                      {m.state === 'checking'
-                        ? 'Checking the model…'
-                        : m.state === 'converting'
-                          ? 'Turning it into bricks…'
-                          : `Downloading ${mb(m.done)} of ${mb(m.total)}`}
-                    </span>
-                  </div>
-                ) : (
-                  <>
-                    {m.state === 'error' && <div className="model-error">{m.error}</div>}
-                    <button className="btn small" onClick={() => download(m.repo)}>
-                      {m.state === 'error' ? 'Try again' : `Download${m.size ? ` (${m.size})` : ''}`}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
+      {!models && <Spinner />}
+      {(
+        [
+          ['small', 'Small: quick on most computers'],
+          ['big', 'Bigger: need more memory and patience'],
+          ['other', 'Other models you asked for'],
+        ] as const
+      ).map(([group, title]) => {
+        const list = models?.filter((m) => (m.group ?? 'other') === group) ?? []
+        return list.length ? (
+          <div key={group}>
+            <div className="model-group">{title}</div>
+            <div className="tpl-grid">{list.map(card)}</div>
           </div>
-        )) ?? <Spinner />}
-      </div>
+        ) : null
+      })}
       <form
         className="hub-form"
         onSubmit={(e) => {
@@ -244,12 +269,15 @@ function ModelGallery({ onOpened }: { onOpened: () => void }) {
           if (repo.trim()) download(repo.trim())
         }}
       >
-        <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="Another model's name on Hugging Face, e.g. distilbert/distilgpt2" />
+        <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="Another model's name on Hugging Face, e.g. roneneldan/TinyStories-3M" />
         <button className="btn small" disabled={!repo.trim()}>
           Download
         </button>
       </form>
-      <div className="hub-note">Works with ResNet, GPT-2 and DistilBERT models up to 1.2 GB. Only the weights are downloaded, in a format that can't run code.</div>
+      <div className="hub-note">
+        Works with ResNet, MobileNetV2, ViT and DeiT, GPT-2 and GPT-Neo, BERT and DistilBERT models up to 1.2 GB. Only the weights are
+        downloaded, in a format that can't run code.
+      </div>
     </>
   )
 }

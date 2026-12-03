@@ -5,7 +5,20 @@ import { api } from '../api'
 import { CATEGORY_COLORS, fmtNum, fmtShape, outputLinear, useStore, type BrickNode } from '../store'
 import { CopyBlock, Modal } from './ui'
 import { EXPLAIN, plainChange, plainShape, planeHint } from '../explain'
-import { AttentionView, ClassLegend, EmbeddingMap, ExampleThumb, FiltersView, LargeViz, PlaneMaps, PlaneView, PredictionView, statsLine, WhyView } from './viz'
+import {
+  AttentionView,
+  ClassLegend,
+  EmbeddingMap,
+  ExampleThumb,
+  FiltersView,
+  LargeViz,
+  PatchAttention,
+  PlaneMaps,
+  PlaneView,
+  PredictionView,
+  statsLine,
+  WhyView,
+} from './viz'
 
 function NumberInput({ value, spec, onCommit }: { value: unknown; spec: ParamSpec; onCommit: (v: number) => void }) {
   const [draft, setDraft] = useState(String(value ?? ''))
@@ -322,13 +335,26 @@ function NodeInspector({ node }: { node: BrickNode }) {
       {flow && (
         <div className="flow">
           <div className="section-title">Your example</div>
-          {flow.attention && (
+          {flow.attention_map && preview?.example.kind === 'image' ? (
             <div className="flow-step">
               <div className="flow-label">
-                Attention <span>who looks at whom</span>
+                Where it looks <span>the class token, over {flow.attention_map.grid * flow.attention_map.grid} squares</span>
               </div>
-              <AttentionView att={flow.attention} tokens={tokens} />
+              <PatchAttention map={flow.attention_map} ex={preview.example} />
+              <div className="viz-caption">
+                The photo is cut into {flow.attention_map.grid}×{flow.attention_map.grid} squares. Brighter squares are the ones the class
+                token, where the answer is read at the end, gathers most from in this block. Each head looks for something different.
+              </div>
             </div>
+          ) : (
+            flow.attention && (
+              <div className="flow-step">
+                <div className="flow-label">
+                  Attention <span>who looks at whom</span>
+                </div>
+                <AttentionView att={flow.attention} tokens={tokens} />
+              </div>
+            )
           )}
           {brick !== 'Input' && brick !== 'Output' && inFlow?.viz && (
             <div className="flow-step">

@@ -11,7 +11,7 @@ function summary(type: string, p: Record<string, unknown>): string {
       return `${p.out_features} units`
     case 'Conv2d':
     case 'Conv1d':
-      return `${p.out_channels} filters · ${p.kernel_size}${type === 'Conv2d' ? `×${p.kernel_size}` : ''}${Number(p.stride) > 1 ? ` · stride ${p.stride}` : ''}`
+      return `${p.out_channels} filters · ${p.kernel_size}${type === 'Conv2d' ? `×${p.kernel_size}` : ''}${Number(p.stride) > 1 ? ` · stride ${p.stride}` : ''}${Number(p.groups ?? 1) > 1 ? (Number(p.groups) === Number(p.out_channels) ? ' · one per map' : ` · ${p.groups} groups`) : ''}`
     case 'ConvTranspose2d':
       return `${p.out_channels} filters · ×${p.stride}`
     case 'MaxPool2d':

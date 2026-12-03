@@ -97,6 +97,25 @@ class CausalTransformerLayer(nn.TransformerEncoderLayer):
         return super().forward(x, src_mask=causal_mask(x.shape[1], x.device))
 
 
+class ToSequence(nn.Module):
+    """[batch, maps, height, width] -> [batch, height*width, maps]: every spot becomes one position."""
+
+    def forward(self, x):
+        return x.flatten(2).transpose(1, 2)
+
+
+class ClassToken(nn.Module):
+    """Puts one learned vector in front of the sequence: [batch, n, dim] -> [batch, n + 1, dim]."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.token = nn.Parameter(torch.zeros(1, 1, dim))
+        nn.init.normal_(self.token, std=0.02)
+
+    def forward(self, x):
+        return torch.cat([self.token.expand(x.shape[0], -1, -1), x], dim=1)
+
+
 def gelu_tanh(x):
     """GELU computed with the tanh shortcut, as GPT-2 does."""
     return nn.functional.gelu(x, approximate="tanh")
@@ -129,7 +148,7 @@ class LearnedPositions(nn.Module):
 
 
 HELPERS = [Add, Multiply, Concat, Reshape, SequencePool, RNNBlock, SelfAttention, CausalTransformerLayer, TransformerLayer,
-           LearnedPositions]
+           LearnedPositions, ToSequence, ClassToken]
 
 # helper classes that call module-level functions, so exported code must include those too
 NEEDS = {"SelfAttention": ["causal_mask"], "CausalTransformerLayer": ["causal_mask"],

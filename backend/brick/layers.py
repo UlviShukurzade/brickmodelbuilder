@@ -159,20 +159,29 @@ def _pad(p: dict, k: int) -> int:
     return k // 2 if pad == "same" else 0
 
 
+def _groups(p: dict, cin: int, cout: int) -> int:
+    g = int(p.get("groups") or 1)
+    if g < 1 or cin % g or cout % g:
+        raise BrickError(f"Groups must divide both the maps coming in ({cin}) and the filters ({cout}).")
+    return g
+
+
 def _conv2d(p: dict, s: list[Shape]):
     positive(p, "out_channels", "kernel_size", "stride")
     need_rank(s[0], (3,), "an image-like input [channels, height, width]",
               "If you flattened earlier, remove the Flatten or add a Reshape.")
     cin, cout, k, st = s[0][0], int(p["out_channels"]), int(p["kernel_size"]), int(p["stride"])
-    pad, bias = _pad(p, k), bool(p.get("bias", True))
+    pad, bias, groups = _pad(p, k), bool(p.get("bias", True)), _groups(p, cin, cout)
     kw = {"kernel_size": k}
     if st != 1:
         kw["stride"] = st
     if pad:
         kw["padding"] = pad
+    if groups != 1:
+        kw["groups"] = groups
     if not bias:
         kw["bias"] = False
-    return nn.Conv2d(cin, cout, k, stride=st, padding=pad, bias=bias), call("nn.Conv2d", cin, cout, **kw)
+    return nn.Conv2d(cin, cout, k, stride=st, padding=pad, groups=groups, bias=bias), call("nn.Conv2d", cin, cout, **kw)
 
 
 CONV_PARAMS = [
@@ -181,6 +190,8 @@ CONV_PARAMS = [
     P("stride", "int", 1, min=1),
     P("padding", "choice", "same", choices=["same", "valid"], help="'same' keeps height/width (at stride 1); 'valid' shrinks them."),
     P("bias", "bool", True, help="One extra learned number per filter. Often off when a Batch Norm follows, since it cancels it anyway."),
+    P("groups", "int", 1, min=1, help="Splits the maps into groups that don't mix. Set it to the number of maps coming in for a "
+                                      "depthwise conv: one small filter per map, far cheaper (MobileNet's trick)."),
 ]
 
 register(Brick(
@@ -194,15 +205,17 @@ def _conv1d(p: dict, s: list[Shape]):
     positive(p, "out_channels", "kernel_size", "stride")
     need_rank(s[0], (2,), "a sequence input [channels, length]")
     cin, cout, k, st = s[0][0], int(p["out_channels"]), int(p["kernel_size"]), int(p["stride"])
-    pad, bias = _pad(p, k), bool(p.get("bias", True))
+    pad, bias, groups = _pad(p, k), bool(p.get("bias", True)), _groups(p, cin, cout)
     kw = {"kernel_size": k}
     if st != 1:
         kw["stride"] = st
     if pad:
         kw["padding"] = pad
+    if groups != 1:
+        kw["groups"] = groups
     if not bias:
         kw["bias"] = False
-    return nn.Conv1d(cin, cout, k, stride=st, padding=pad, bias=bias), call("nn.Conv1d", cin, cout, **kw)
+    return nn.Conv1d(cin, cout, k, stride=st, padding=pad, groups=groups, bias=bias), call("nn.Conv1d", cin, cout, **kw)
 
 
 register(Brick(
@@ -279,6 +292,7 @@ def _simple(cls_name: str, **fixed):
 for t, desc in [
     ("ReLU", "Keeps positive values, zeroes out negatives. The default choice."),
     ("GELU", "Smooth ReLU variant, popular in transformers."),
+    ("ReLU6", "Like ReLU, but stops at 6. MobileNet uses it, so numbers stay small enough for cheap phone hardware."),
     ("SiLU", "x · sigmoid(x), a.k.a. Swish. Smooth and works well in deep nets."),
     ("Tanh", "Squashes values into (-1, 1)."),
     ("Sigmoid", "Squashes values into (0, 1)."),
@@ -377,6 +391,17 @@ register(Brick("Reshape", "Reshape", "Shape",
                params=[P("shape", "shape", [1, 28, 28], "Target shape")],
                make=_reshape,
                expr=lambda v, p: f"{v[0]}.reshape({v[0]}.size(0), {', '.join(str(int(x)) for x in p['shape'])})"))
+
+
+def _to_sequence(p: dict, s: list[Shape]):
+    need_rank(s[0], (3,), "maps [channels, height, width]")
+    return M.ToSequence(), None
+
+
+register(Brick("ToSequence", "Maps to positions", "Shape",
+               "Turns maps into a sequence: every spot of the picture becomes one position, with one number per map. "
+               "[C, H, W] → [H×W, C]. How a vision transformer turns patches of a photo into 'words'.",
+               make=_to_sequence, expr=lambda v, p: f"{v[0]}.flatten(2).transpose(1, 2)"))
 
 
 # ---------------------------------------------------------------- merge
@@ -512,6 +537,17 @@ def _positions(p: dict, s: list[Shape]):
 register(Brick("PositionalEmbedding", "Positions", "Sequence",
                "Adds a learned vector per position so attention layers know word order.",
                params=[P("max_len", "int", 512, "Max length", min=1)], make=_positions, helper="LearnedPositions"))
+
+
+def _class_token(p: dict, s: list[Shape]):
+    need_rank(s[0], (2,), "a sequence [length, dim]")
+    return M.ClassToken(s[0][1]), call("ClassToken", s[0][1])
+
+
+register(Brick("ClassToken", "Class token", "Sequence",
+               "Adds one extra learned position at the start: [N, dim] → [N+1, dim]. Attention gathers what the whole "
+               "input means into it, and the answer is read from there (Sequence Pool 'first').",
+               make=_class_token, helper="ClassToken"))
 
 
 def _seqpool_expr(v: list[str], p: dict) -> str:
