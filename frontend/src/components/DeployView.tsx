@@ -177,11 +177,11 @@ function TextPrompt({ spec, onSubmit }: { spec: PublicSpec; onSubmit: (v: unknow
         onSubmit({ prompt, max_new_tokens: length, temperature: temp })
       }}
     >
-      <Field label="Start the text" help="The model continues from here, one character at a time.">
+      <Field label="Start the text" help={`The model continues from here, one ${spec.tokenizer ? 'word piece' : 'character'} at a time.`}>
         <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} spellCheck={false} />
       </Field>
       <div className="grid2">
-        <Field label={`Length: ${length} characters`}>
+        <Field label={`Length: ${length} ${spec.tokenizer ? 'word pieces' : 'characters'}`}>
           <input type="range" min={20} max={600} step={10} value={length} onChange={(e) => setLength(Number(e.target.value))} />
         </Field>
         <Field label={`Creativity: ${temp.toFixed(1)}`} help={temp < 0.4 ? 'Safe and repetitive' : temp > 1.1 ? 'Wild, more mistakes' : 'Balanced'}>
@@ -189,6 +189,24 @@ function TextPrompt({ spec, onSubmit }: { spec: PublicSpec; onSubmit: (v: unknow
         </Field>
       </div>
       <button className="btn primary">Write</button>
+    </form>
+  )
+}
+
+function SentenceInput({ spec, onSubmit }: { spec: PublicSpec; onSubmit: (v: unknown) => void }) {
+  const [text, setText] = useState(spec.prompt ?? '')
+  return (
+    <form
+      className="tab-form"
+      onSubmit={(e) => {
+        e.preventDefault()
+        onSubmit(text)
+      }}
+    >
+      <Field label="A sentence" help={`The model sorts it into ${spec.class_names?.join(' or ') ?? 'its classes'}.`}>
+        <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} />
+      </Field>
+      <button className="btn primary">Sort it</button>
     </form>
   )
 }
@@ -291,6 +309,8 @@ function Playground({ dep }: { dep: Deployment }) {
           <TabularForm spec={spec} onSubmit={run} />
         ) : spec.kind === 'text' ? (
           <TextPrompt spec={spec} onSubmit={run} />
+        ) : spec.kind === 'sentences' ? (
+          <SentenceInput spec={spec} onSubmit={run} />
         ) : (
           <VectorInput spec={spec} example={dep.example} onSubmit={run} />
         )}

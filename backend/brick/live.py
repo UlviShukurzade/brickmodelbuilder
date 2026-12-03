@@ -19,12 +19,15 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from . import preview, trainer
+from . import hub, preview, trainer
 from .graph import GraphModule, compile_graph
+from .layers import fmt
 
 BUDGET_S = 0.3       # most time one request may spend training
 MAX_STEPS = 500      # most steps one request may ask for
 MAX_SESSIONS = 8     # (a race uses two)
+MAX_WEIGHTS = 400_000_000  # weights kept in memory across sessions (downloaded models are big)
+WHY_WHILE_LEARNING = 20_000_000  # bigger models (or bigger photos) explain their guess only while paused: it costs as much as a step
 HISTORY = 240        # points kept for the learning curve
 MISTAKES_SHOWN = 12  # wrong examples listed
 
@@ -46,6 +49,9 @@ class Session:
     history: list[dict] = field(default_factory=list)
     mistakes: dict | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    moved: bool = False        # on its training device yet (a model is looked at on the CPU until it first learns)
+    measured_at: float = 0.0   # when the score was last measured, and how long that took
+    measure_s: float = 0.0
 
 
 _sessions: OrderedDict[str, Session] = OrderedDict()
@@ -55,7 +61,8 @@ _lock = threading.Lock()
 def _key(graph: dict, dataset: dict, seed: int, cfg: dict) -> str:
     """What the learning depends on. Moving a brick doesn't count, except where it changes the
     order of a merge's inputs."""
-    nodes = sorted((n["id"], n.get("type"), json.dumps(n.get("params") or {}, sort_keys=True)) for n in graph.get("nodes", []))
+    nodes = sorted((n["id"], n.get("type"), json.dumps(n.get("params") or {}, sort_keys=True), n.get("pretrained") or "")
+                   for n in graph.get("nodes", []))
     pos = {n["id"]: (n.get("position") or {}).get("x", 0) for n in graph.get("nodes", [])}
     incoming: dict[str, list[str]] = {}
     for e in graph.get("edges", []):
@@ -74,16 +81,31 @@ def _why_not(an) -> str:
 def _build(key: str, graph: dict, data, seed: int, cfg: dict) -> Session:
     info = data.info
     with torch.random.fork_rng(devices=[]):
-        gm, an, steps = compile_graph(graph, tuple(info["input_shape"]), info["input_dtype"], device="cpu",
-                                      expected_output=tuple(info["output_shape"]), seed=seed)
+        gm, an, steps = compile_graph(graph, tuple(info["input_shape"]), info["input_dtype"], device="cpu", seed=seed)
     if gm is None:
         return Session(key, an.ok, steps, None, reason=_why_not(an))
+    want = tuple(info["output_shape"])
+    if tuple(an.output_shape or ()) != want:  # it can still be looked at, but not learn from this data
+        got = tuple(an.output_shape or ())
+        own = hub.own_labels(graph, got[-1]) if len(got) == 1 else None
+        if own:
+            reason = (f"it still answers with {own[1]}'s own {len(own[0]):,} labels, and {info['name']} has "
+                      f"{want[-1]}. Set the last Linear to {want[-1]} units: only that brick starts fresh, the rest "
+                      f"keeps what it learned.")
+        else:
+            reason = (f"the dataset needs an output of {fmt(want)} but the model produces {fmt(got)}. Adjust the "
+                      f"last layer (e.g. a Linear with {want[-1]} units).")
+        return Session(key, True, steps, None, reason=reason)
     device = trainer.pick_device("auto", info["kind"], an.total_params)
-    gm.to(device)
+    # big photos: stays on the CPU until it first learns. Looking is quick there, while the GPU first needs
+    # many seconds to warm up for a deep conv net on big pictures
+    later = _big_input(data) and device.type != "cpu"
+    if not later:
+        gm.to(device)
     gen = torch.Generator().manual_seed(seed)
     return Session(key, True, steps, gm, opt=trainer._optimizer(cfg, gm.parameters()),
                    loss_fn=trainer._loss_fn(info["task"]), gen=gen, device=device,
-                   batch_size=max(1, min(256, int(cfg["batch_size"]))))
+                   batch_size=max(1, min(256, int(cfg["batch_size"]))), moved=not later)
 
 
 def _session(sid: str, key: str, graph: dict, data, seed: int, cfg: dict) -> Session:
@@ -101,12 +123,33 @@ def _session(sid: str, key: str, graph: dict, data, seed: int, cfg: dict) -> Ses
     with _lock:
         _sessions[sid] = s
         _sessions.move_to_end(sid)
-        while len(_sessions) > MAX_SESSIONS:
-            _sessions.popitem(last=False)
+        _trim(sid)
     return s
 
 
+def _weights(s: Session) -> int:
+    return sum(p.numel() for st in s.steps if st.module is not None for p in st.module.parameters())
+
+
+def _trim(sid: str) -> None:
+    """Forget the least recently used sessions beyond the count, or beyond the memory they may use,
+    but never the one in use or its racing partner."""
+    keep = {sid, sid + ":A", sid.removesuffix(":A")}
+    gone = False
+    while True:
+        old = [k for k in _sessions if k not in keep]
+        if not old or (len(_sessions) <= MAX_SESSIONS and sum(_weights(s) for s in _sessions.values()) <= MAX_WEIGHTS):
+            break
+        _sessions.pop(old[0])
+        gone = True
+    if gone and torch.backends.mps.is_available():
+        torch.mps.empty_cache()  # hand the freed memory back, so the rest of the computer gets it
+
+
 def _train(s: Session, data, n: int, budget: float | None = BUDGET_S) -> int:
+    if not s.moved:
+        s.model.to(s.device)  # the optimizer holds the same parameters, now on the device
+        s.moved, s.measure_s = True, 0.0  # measure again soon: on the device it's much quicker
     s.model.train()
     xtr, ytr = data.x_train, data.y_train
     done, t0 = 0, time.perf_counter()
@@ -136,6 +179,8 @@ def _thumb(data, i: int) -> dict:
         return {"kind": "image", "channels": a.shape[0], "h": a.shape[1], "w": a.shape[2],
                 "data": preview._b64(a.transpose(1, 2, 0))}
     d = preview._describe_example(data, x, data.y_val[i])
+    if d["kind"] == "sentence":
+        return {"kind": "text", "text": d["text"][:80]}
     if d["kind"] == "tabular":
         return {"kind": "text", "text": ", ".join(f"{f['name']} {f['value']}" for f in d["fields"][:3])}
     if d["kind"] == "point":
@@ -178,15 +223,21 @@ def _mistakes(data, out: torch.Tensor, y: torch.Tensor) -> dict | None:
 def _measure(s: Session, data) -> dict:
     """Loss and accuracy on the same held-out examples every time, so the curve is comparable."""
     kind, task = data.info["kind"], data.info["task"]
-    n = min(len(data.x_val), 32 if kind == "text" else 256 if kind == "image" else 512)
+    big = _big_input(data)
+    n = min(len(data.x_val), 32 if kind == "text" else 128 if kind == "sentences" else (48 if s.moved else 24) if big
+            else 256 if kind == "image" else 512)
+    dev = s.device if s.moved else torch.device("cpu")
+    t0 = time.perf_counter()
     s.model.eval()
     with torch.no_grad():
-        out = s.model(data.prep(data.x_val[:n].to(s.device)))
-        y = data.y_val[:n].to(s.device)
+        chunk = 16 if big else n  # big pictures in small batches, so they don't crowd the memory
+        out = torch.cat([s.model(data.prep(data.x_val[i:min(i + chunk, n)].to(dev))) for i in range(0, n, chunk)])
+        y = data.y_val[:n].to(dev)
         loss = float(s.loss_fn(out, y))
         acc = None if task == "regression" else float(trainer._correct(out, y)) / max(1, n)
         s.mistakes = _mistakes(data, out, y)
     s.model.train()
+    s.measured_at, s.measure_s = time.perf_counter(), time.perf_counter() - t0
     return {"step": s.step, "loss": round(loss, 4) if math.isfinite(loss) else None,
             "acc": round(acc, 4) if acc is not None else None}
 
@@ -205,15 +256,23 @@ def _live_info(s: Session, data, cfg: dict, trained: int) -> dict:
     }
 
 
+def _big_input(data) -> bool:
+    """Photos scaled up for a downloaded model: every pass through the model costs a lot more."""
+    return int(np.prod(data.info["input_shape"])) > 3 * 64 * 64
+
+
 def _advance(s: Session, data, steps: int, exact: bool = False) -> int:
     """Train, then record where it stands. With `exact`, train exactly `steps` (no time limit), so a
-    racing pair stays in step."""
+    racing pair stays in step. Measuring a big model is slow, so it's measured at most a quarter of
+    the time, and at least every 3 seconds (racing pairs always, so their curves line up)."""
     trained = 0
     if steps > 0 and s.model is not None:
         if exact:
             trained = _train(s, data, steps, budget=None)
         else:
             trained = _train(s, data, min(int(steps), MAX_STEPS))
+        if not exact and s.history and time.perf_counter() - s.measured_at < min(3 * s.measure_s, 3.0):
+            return trained
         point = _measure(s, data)
         if point["loss"] is None:  # blew up: the learning rate is too high for this model
             s.reason = "The numbers blew up (the loss became infinite). Try a smaller learning rate on the Train tab."
@@ -221,7 +280,7 @@ def _advance(s: Session, data, steps: int, exact: bool = False) -> int:
         if len(s.history) > HISTORY:
             s.history = s.history[::2]
     elif s.model is not None and not s.history:
-        s.history.append(_measure(s, data))  # where it starts: random weights
+        s.history.append(_measure(s, data))  # where it starts: random (or downloaded) weights
     return trained
 
 
@@ -247,7 +306,8 @@ def step(sid: str, graph: dict, dataset: dict, seed: int = 0, steps: int = 0, co
             a = _restart(sid + ":A", akey, race, data, seed, cfg)
     with s.lock:
         trained = _advance(s, data, steps)
-        out = preview.run(graph, dataset, index, seed, text, allow_download, compiled=(s.ok, s.steps))
+        why = steps == 0 or (_weights(s) <= WHY_WHILE_LEARNING and not _big_input(data))
+        out = preview.run(graph, dataset, index, seed, text, allow_download, compiled=(s.ok, s.steps), why=why)
         out["live"] = _live_info(s, data, cfg, trained)
     if a is not None:
         with a.lock:
@@ -264,6 +324,7 @@ def _restart(sid: str, key: str, graph: dict, data, seed: int, cfg: dict) -> Ses
     s = _build(key, graph, data, seed, cfg)
     with _lock:
         _sessions[sid] = s
+        _trim(sid)
     return s
 
 

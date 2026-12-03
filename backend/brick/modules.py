@@ -52,6 +52,8 @@ class SequencePool(nn.Module):
     def forward(self, x):
         if self.mode == "max":
             return x.amax(dim=1)
+        if self.mode == "first":
+            return x[:, 0]
         return x.mean(dim=1)
 
 
@@ -95,6 +97,25 @@ class CausalTransformerLayer(nn.TransformerEncoderLayer):
         return super().forward(x, src_mask=causal_mask(x.shape[1], x.device))
 
 
+def gelu_tanh(x):
+    """GELU computed with the tanh shortcut, as GPT-2 does."""
+    return nn.functional.gelu(x, approximate="tanh")
+
+
+class TransformerLayer(nn.TransformerEncoderLayer):
+    """A transformer block with the options pretrained models need: causal (GPT-style), Layer Norm
+    first (GPT-2) and the GELU activation (BERT-style models use "gelu", GPT-2 "gelu_tanh")."""
+
+    def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1, causal=False, norm_first=False, activation="relu"):
+        act = gelu_tanh if activation == "gelu_tanh" else activation
+        super().__init__(d_model, nhead, dim_feedforward=dim_feedforward, dropout=dropout, activation=act,
+                         batch_first=True, norm_first=norm_first)
+        self.causal = causal
+
+    def forward(self, x):
+        return super().forward(x, src_mask=causal_mask(x.shape[1], x.device) if self.causal else None)
+
+
 class LearnedPositions(nn.Module):
     """Adds a learned position vector to every step of a [batch, seq, dim] tensor."""
 
@@ -107,7 +128,9 @@ class LearnedPositions(nn.Module):
         return x + self.pos[:, : x.shape[1], :]
 
 
-HELPERS = [Add, Multiply, Concat, Reshape, SequencePool, RNNBlock, SelfAttention, CausalTransformerLayer, LearnedPositions]
+HELPERS = [Add, Multiply, Concat, Reshape, SequencePool, RNNBlock, SelfAttention, CausalTransformerLayer, TransformerLayer,
+           LearnedPositions]
 
 # helper classes that call module-level functions, so exported code must include those too
-NEEDS = {"SelfAttention": ["causal_mask"], "CausalTransformerLayer": ["causal_mask"]}
+NEEDS = {"SelfAttention": ["causal_mask"], "CausalTransformerLayer": ["causal_mask"],
+         "TransformerLayer": ["causal_mask", "gelu_tanh"]}

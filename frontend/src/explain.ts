@@ -18,12 +18,12 @@ const ATTENTION_LOOK =
 
 export const EXPLAIN: Record<string, Explainer> = {
   Input: {
-    what: 'Where your data enters. Every example becomes numbers: an image becomes one number per pixel, a table row one number per column, text one id per character.',
+    what: 'Where your data enters. Every example becomes numbers: an image becomes one number per pixel, a table row one number per column, text one id per character (or per word piece, for models downloaded from Hugging Face).',
     why: 'A model only ever sees numbers. Everything after this brick is math on these numbers.',
     look: 'This is the example the model is reading right now. Use the arrows on the example card to try others.',
   },
   Output: {
-    what: "The model's answer. For classification it's one score per class, shown as probabilities. For a language model it's a guess for the next character at every position.",
+    what: "The model's answer. For classification it's one score per class, shown as probabilities. For a language model it's a guess for the next character (or word piece) at every position.",
     why: 'Training compares this answer with the right one, then nudges every weight in the model so the right answer becomes a little more likely. That is all "learning" is.',
     look: 'Before training the answer is a guess: every class gets roughly the same probability. After training, the right one should stand out.',
   },
@@ -33,9 +33,9 @@ export const EXPLAIN: Record<string, Explainer> = {
     look: 'Each bar or cell is one output number: orange is positive, blue negative. With random weights they are a jumble; training makes them mean something.',
   },
   Embedding: {
-    what: 'A lookup table. Each character id picks one row of numbers from the table, so a character becomes a list of numbers the model can do math on.',
-    why: 'An id like 17 means nothing by itself. During training, characters that behave alike (like vowels) end up with similar rows.',
-    look: 'Each row of the picture is one character of your text. The same character always gets the same row of colors.',
+    what: 'A lookup table. Each token id (a character, or a word piece) picks one row of numbers from the table, so it becomes a list of numbers the model can do math on.',
+    why: 'An id like 17 means nothing by itself. During training, tokens that behave alike (like vowels, or like "cat" and "dog") end up with similar rows.',
+    look: 'Each row of the picture is one token of your text. The same token always gets the same row of colors.',
   },
   Conv2d: {
     what: 'A small grid of weights, called a filter, slides over the image. At each spot it multiplies the patch underneath and adds it up. Each filter makes one new map.',
@@ -181,20 +181,21 @@ type Ctx = { info: DatasetInfo | null; brick?: string }
 /** "[32, 28, 28]" -> "32 maps of 28×28" */
 export function plainShape(shape: number[] | null | undefined, { info, brick }: Ctx): string {
   if (!shape) return '—'
-  const text = info?.kind === 'text'
+  const text = info?.kind === 'text' || info?.kind === 'sentences'
+  const unit = info?.tokenizer ? 'word pieces' : 'characters'
   if (brick === 'Input') {
     if (shape.length === 3 && (shape[0] === 1 || shape[0] === 3))
       return shape[0] === 1
         ? `a grayscale image of ${shape[1]}×${shape[2]} pixels`
         : `a color image of ${shape[1]}×${shape[2]} pixels (red, green and blue for each)`
-    if (shape.length === 1 && text) return `${n(shape[0])} characters, each as an id number`
+    if (shape.length === 1 && text) return `${n(shape[0])} ${unit}, each as an id number`
     if (shape.length === 1 && info?.kind === 'tabular') return `a table row as ${n(shape[0])} numbers`
     if (shape.length === 1 && shape[0] === 2) return 'a point: 2 numbers (x and y)'
   }
   if (brick === 'Output' && info) {
     if (info.task === 'classification' && shape.length === 1) return `${n(shape[0])} scores, one per class`
     if (info.task === 'next_token' && shape.length === 2)
-      return `${n(shape[1])} scores at each of the ${n(shape[0])} positions, one per possible next character`
+      return `${n(shape[1])} scores at each of the ${n(shape[0])} positions, one per possible next ${info.tokenizer ? 'word piece' : 'character'}`
     if (info.task === 'regression' && total(shape) === 1) return 'one number'
   }
   if (shape.length === 3) {
@@ -203,7 +204,7 @@ export function plainShape(shape: number[] | null | undefined, { info, brick }: 
   }
   if (shape.length === 2) {
     if (shape[1] === 1) return `a sequence of ${n(shape[0])} numbers`
-    const where = text && shape[0] === info?.context ? 'characters' : 'positions'
+    const where = text && shape[0] === info?.context ? unit : 'positions'
     return `${n(shape[0])} ${where}, ${n(shape[1])} numbers each (${n(total(shape))} in total)`
   }
   if (shape.length === 1) return shape[0] === 1 ? 'one number' : `a list of ${n(shape[0])} numbers`
@@ -265,7 +266,7 @@ export function plainChange(
         ? `Rescales the ${n(i![1])} numbers at each of the ${n(i![0])} positions.`
         : `Rescales the ${n(total(i!))} numbers together.`
     case 'Embedding':
-      return `Looks up a row of ${n(Number(p.embedding_dim))} numbers for each of the ${n(i![0])} characters, from a table with ${n(Number(p.num_embeddings))} rows (one per possible character).`
+      return `Looks up a row of ${n(Number(p.embedding_dim))} numbers for each of the ${n(i![0])} ${info?.tokenizer ? 'word pieces' : 'characters'}, from a table with ${n(Number(p.num_embeddings))} rows (one per possible ${info?.tokenizer ? 'word piece' : 'character'}).`
     case 'PositionalEmbedding':
       return `Adds a different learned list of ${n(i![1])} numbers to each of the ${n(i![0])} positions.`
     case 'SelfAttention':
@@ -276,6 +277,7 @@ export function plainChange(
       return `Each of the ${n(i![0])} positions looks at ${who} through ${heads} attention head${heads === 1 ? '' : 's'}, and mixes in what it finds.${ff} The shape stays the same.`
     }
     case 'SequencePool':
+      if (p.mode === 'first') return `Keeps only the first of the ${n(i![0])} positions: one list of ${n(out[0])} numbers.`
       return `${p.mode === 'max' ? 'Takes the maximum' : 'Averages'} over all ${n(i![0])} positions: one list of ${n(out[0])} numbers.`
     case 'LSTM':
     case 'GRU':
@@ -292,7 +294,8 @@ export function plainChange(
       if (!info) return null
       if (info.task === 'classification')
         return `${n(out[0])} scores, turned into a probability for each class: ${(info.class_names ?? []).slice(0, 4).join(', ')}${(info.class_names?.length ?? 0) > 4 ? '…' : ''}`
-      if (info.task === 'next_token') return 'At every position, a probability for each character that could come next.'
+      if (info.task === 'next_token')
+        return `At every position, a probability for each ${info.tokenizer ? 'word piece' : 'character'} that could come next.`
       return 'The predicted value.'
     default:
       return null

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ReactFlowProvider } from '@xyflow/react'
-import { api, type ProjectSummary, type Template } from './api'
+import { api, type HubModel, type ProjectSummary, type Template } from './api'
 import { useStore } from './store'
 import Editor from './components/Editor'
 import TrainView from './components/TrainView'
@@ -15,7 +15,7 @@ function useAnalysis() {
   const sig = useMemo(
     () =>
       JSON.stringify([
-        nodes.map((n) => [n.id, n.data.brick, n.data.params, Math.round(n.position.x / 40)]),
+        nodes.map((n) => [n.id, n.data.brick, n.data.params, n.data.pretrained ?? null, Math.round(n.position.x / 40)]),
         edges.map((e) => [e.source, e.target]),
         dataset,
       ]),
@@ -107,6 +107,7 @@ function TemplateGallery({ onClose, closable }: { onClose: () => void; closable:
   }
   return (
     <Modal title="Start a new model" onClose={closable ? onClose : () => {}} wide>
+      <div className="section-title first">Build your own</div>
       <div className="tpl-grid">
         {templates?.map((t) => (
           <button key={t.id} className="tpl" onClick={() => create(t)} disabled={!!busy}>
@@ -121,6 +122,7 @@ function TemplateGallery({ onClose, closable }: { onClose: () => void; closable:
           </button>
         )) ?? <Spinner />}
       </div>
+      <ModelGallery onOpened={onClose} />
       {projects.length > 0 && (
         <>
           <div className="section-title">Or open a recent project</div>
@@ -142,6 +144,113 @@ function TemplateGallery({ onClose, closable }: { onClose: () => void; closable:
         </>
       )}
     </Modal>
+  )
+}
+
+const busyState = (m: HubModel) => m.state === 'checking' || m.state === 'downloading' || m.state === 'converting'
+const mb = (n?: number) => `${Math.round((n ?? 0) / 1e6).toLocaleString()} MB`
+
+/** Models trained by others, downloaded from Hugging Face and laid out as bricks. */
+function ModelGallery({ onOpened }: { onOpened: () => void }) {
+  const [models, setModels] = useState<HubModel[] | null>(null)
+  const [repo, setRepo] = useState('')
+  const [opening, setOpening] = useState<string | null>(null)
+  const { openProject, notify } = useStore.getState()
+  const refresh = () => api.models().then(setModels).catch(() => {})
+  useEffect(() => {
+    refresh()
+  }, [])
+  const working = models?.some(busyState)
+  useEffect(() => {
+    if (!working) return
+    const t = setInterval(refresh, 800)
+    return () => clearInterval(t)
+  }, [working])
+
+  const download = async (r: string) => {
+    try {
+      await api.downloadModel(r)
+      setRepo('')
+      refresh()
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    }
+  }
+  const open = async (m: HubModel) => {
+    setOpening(m.key)
+    try {
+      const p = await api.createFromModel(m.key)
+      await openProject(p.id)
+      onOpened()
+    } catch (e) {
+      notify((e as Error).message, 'error')
+    } finally {
+      setOpening(null)
+    }
+  }
+
+  return (
+    <>
+      <div className="section-title">Or look inside a trained model</div>
+      <p className="gallery-note">
+        Download a model someone else trained from Hugging Face. Brick lays it out as bricks, with everything it learned, so you can see
+        what each part does to your example. Then teach it something new.
+      </p>
+      <div className="tpl-grid">
+        {models?.map((m) => (
+          <div key={m.key} className={`tpl model-card ${m.state}`}>
+            <div className="model-icon" aria-hidden>
+              {m.family === 'resnet' ? '▦' : m.family === 'gpt2' ? '✎' : m.family === 'distilbert' ? '❝' : '⬇'}
+            </div>
+            <div className="tpl-info">
+              <div className="tpl-name">{m.name}</div>
+              <div className="tpl-sub">{m.subtitle}</div>
+              {m.description && <div className="tpl-desc">{m.description}</div>}
+              <div className="model-action">
+                {m.state === 'ready' ? (
+                  <button className="btn small primary" onClick={() => open(m)} disabled={!!opening}>
+                    {opening === m.key ? <Spinner /> : 'Open'}
+                  </button>
+                ) : busyState(m) ? (
+                  <div className="model-progress">
+                    <div className="bar">
+                      <span style={{ width: `${m.total ? Math.round(((m.done ?? 0) / m.total) * 100) : m.state === 'converting' ? 100 : 4}%` }} />
+                    </div>
+                    <span>
+                      {m.state === 'checking'
+                        ? 'Checking the model…'
+                        : m.state === 'converting'
+                          ? 'Turning it into bricks…'
+                          : `Downloading ${mb(m.done)} of ${mb(m.total)}`}
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {m.state === 'error' && <div className="model-error">{m.error}</div>}
+                    <button className="btn small" onClick={() => download(m.repo)}>
+                      {m.state === 'error' ? 'Try again' : `Download${m.size ? ` (${m.size})` : ''}`}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )) ?? <Spinner />}
+      </div>
+      <form
+        className="hub-form"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (repo.trim()) download(repo.trim())
+        }}
+      >
+        <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="Another model's name on Hugging Face, e.g. distilbert/distilgpt2" />
+        <button className="btn small" disabled={!repo.trim()}>
+          Download
+        </button>
+      </form>
+      <div className="hub-note">Works with ResNet, GPT-2 and DistilBERT models up to 1.2 GB. Only the weights are downloaded, in a format that can't run code.</div>
+    </>
   )
 }
 

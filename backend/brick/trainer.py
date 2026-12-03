@@ -222,7 +222,7 @@ class Run:
                 raise RuntimeError("Training diverged (loss became NaN/inf). Try a lower learning rate.")
             dt = time.time() - t0
             self.throughput = seen / max(dt, 1e-6)
-            val = _evaluate(model, data, xva, yva, loss_fn, task, bs)
+            val = _evaluate(model, data, xva, yva, loss_fn, task, _eval_batch(data, bs))
             m = {"epoch": epoch, "train_loss": float(tot_loss) / seen, "val_loss": val["loss"], "time": dt,
                  "lr": opt.param_groups[0]["lr"]}
             if task != "regression":
@@ -243,7 +243,8 @@ class Run:
             if task == "classification":
                 msg += f" · val accuracy {m['val_acc'] * 100:.1f}%"
             elif task == "next_token":
-                msg += f" · perplexity {m['val_ppl']:.2f} · next-character accuracy {m['val_acc'] * 100:.1f}%"
+                unit = "word-piece" if data.spec.get("tokenizer") else "character"
+                msg += f" · perplexity {m['val_ppl']:.2f} · next-{unit} accuracy {m['val_acc'] * 100:.1f}%"
             else:
                 msg += f" · val MAE {self._denorm_mae(m['val_mae'], data.spec):.4g}"
             self.log(msg + f" · {dt:.1f}s")
@@ -322,12 +323,20 @@ def _augment(xb: torch.Tensor) -> torch.Tensor:
     return torch.roll(xb, shifts=(int(dy), int(dx)), dims=(-2, -1))
 
 
+def _eval_batch(data, bs: int) -> int:
+    """How many examples to push through at once when only predicting: fewer for big inputs, such as
+    photos scaled up for a downloaded model, so they fit in memory."""
+    big = int(np.prod(data.info["input_shape"])) > 3 * 64 * 64
+    return max(bs, 64) if big else max(bs, 512)
+
+
 def _batches(n: int, bs: int):
     for i in range(0, n, bs):
         yield slice(i, min(n, i + bs))
 
 
-def _predict_all(model, data, x, bs=1024):
+def _predict_all(model, data, x, bs=None):
+    bs = bs or _eval_batch(data, 128)
     outs = [model(data.prep(x[s])) for s in _batches(len(x), bs)]
     return torch.cat(outs)
 
@@ -352,7 +361,7 @@ def _evaluate(model, data, x, y, loss_fn, task, bs) -> dict:
     model.eval()
     tot, correct, mae = 0.0, 0.0, 0.0
     with torch.no_grad():
-        for s in _batches(len(x), max(bs, 512)):
+        for s in _batches(len(x), bs):
             out = model(data.prep(x[s]))
             yb = y[s]
             tot += float(loss_fn(out, yb)) * len(yb)

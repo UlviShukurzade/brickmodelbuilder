@@ -561,8 +561,26 @@ function PredThumb({ pred }: { pred: PreviewPrediction }) {
         </span>
       </div>
     )
+  if (pred.kind === 'own')
+    return (
+      <div className="pred-thumb">
+        <span>
+          guess <b>{pred.top[0]?.label}</b> {Math.round((pred.top[0]?.p ?? 0) * 100)}%
+        </span>
+      </div>
+    )
   return <div className="pred-thumb bad">output doesn't fit the data</div>
 }
+
+/** Word pieces back into readable text: GPT-2's pieces carry their own spaces; BERT marks the
+ * pieces that continue a word with ##. */
+export function tokensText(tokens: string[]): string {
+  if (!tokens.some((t) => t.startsWith('##') || /^\[[A-Z]+\]$/.test(t))) return tokens.join('')
+  return tokens.map((t, i) => (t.startsWith('##') ? t.slice(2) : i ? ' ' + t : t)).join('')
+}
+
+/** A token as a label: spaces made visible. */
+const showTok = (t: string) => (t === '\n' ? '↵' : t === ' ' ? '␣' : t.replace(/^ /, '·').replace(/\n/g, '↵'))
 
 const fmt = (v: number | undefined) => (v === undefined ? '—' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2))
 
@@ -574,8 +592,14 @@ export function PredictionView({ pred, example }: { pred: PreviewPrediction; exa
     return (
       <div className="pred">
         <div className="pred-head">
-          The model guesses <b>{pred.labels[top[1]]}</b> ({Math.round(top[0] * 100)}% sure). The right answer is{' '}
-          <b>{pred.labels[pred.target]}</b>.
+          The model guesses <b>{pred.labels[top[1]]}</b> ({Math.round(top[0] * 100)}% sure).{' '}
+          {pred.target >= 0 ? (
+            <>
+              The right answer is <b>{pred.labels[pred.target]}</b>.
+            </>
+          ) : (
+            'This is your own sentence, so there is no right answer to compare with.'
+          )}
         </div>
         <div className="prob-rows">
           {rows.map(([p, i]) => (
@@ -590,6 +614,66 @@ export function PredictionView({ pred, example }: { pred: PreviewPrediction; exa
           ))}
         </div>
         <div className="viz-caption">The thin line is chance: {Math.round(pred.chance * 100)}% if the model picked at random.</div>
+      </div>
+    )
+  }
+  if (pred.kind === 'own')
+    return (
+      <div className="pred">
+        <div className="pred-head">
+          {pred.model} still answers with its own {pred.count.toLocaleString()} labels. Its best guesses:
+        </div>
+        <div className="prob-rows">
+          {pred.top.map((t) => (
+            <div key={t.label} className="prob-row">
+              <span className="prob-name">{t.label}</span>
+              <span className="prob-track">
+                <span className="prob-fill" style={{ width: `${t.p * 100}%` }} />
+              </span>
+              <span className="prob-val">{(t.p * 100).toFixed(0)}%</span>
+            </div>
+          ))}
+        </div>
+        <div className="viz-caption">
+          {pred.answer && (
+            <>
+              The dataset calls this <b>{pred.answer}</b>.{' '}
+            </>
+          )}
+          To have it answer with the dataset's {pred.classes} classes instead, set the last Linear to {pred.classes} units. Only that brick
+          starts fresh; everything else keeps what it learned. That is fine-tuning.
+        </div>
+      </div>
+    )
+  if (pred.kind === 'next' && pred.guess_tokens) {
+    const read = pred.read_tokens ?? []
+    const guesses = pred.guess_tokens
+    return (
+      <div className="pred">
+        <div className="viz-caption">After every word piece it read (top), the model guesses the next one (below). Green: it guessed right.</div>
+        <div className="tok-pairs">
+          {guesses.map((g, i) => (
+            <span key={i} className="tok-pair">
+              <b>{showTok(read[i] ?? '')}</b>
+              <i className={g === pred.target_tokens?.[i] ? 'hit' : ''}>{showTok(g)}</i>
+            </span>
+          ))}
+        </div>
+        <div className="pred-head">
+          {pred.accuracy !== null && (
+            <>
+              Right <b>{Math.round(pred.accuracy * 100)}%</b> of the time.{' '}
+            </>
+          )}
+          After the last word piece it would write:
+        </div>
+        <div className="next-top">
+          {pred.top.map((t) => (
+            <span key={t.char}>
+              <b className="mono">{JSON.stringify(t.char)}</b> {(t.p * 100).toFixed(0)}%
+            </span>
+          ))}
+        </div>
       </div>
     )
   }
@@ -647,7 +731,7 @@ export function PredictionView({ pred, example }: { pred: PreviewPrediction; exa
 
 // ---------------------------------------------------------------- per-brick pictures
 function TokensThumb({ tokens }: { tokens: string[] }) {
-  const s = tokens.join('').replace(/\n/g, '↵')
+  const s = tokensText(tokens).replace(/\n/g, '↵')
   return <div className="tok-thumb mono">{s.length > 22 ? s.slice(0, 22) + '…' : s}</div>
 }
 
@@ -656,7 +740,7 @@ function TokensView({ tokens, ids }: { tokens: string[]; ids: number[] }) {
     <div className="tok-cells">
       {tokens.map((c, i) => (
         <span key={i} className="tok-cell" title={`${JSON.stringify(c)} → id ${ids[i]}`}>
-          <b>{c === '\n' ? '↵' : c === ' ' ? '␣' : c}</b>
+          <b>{showTok(c)}</b>
           <i>{ids[i]}</i>
         </span>
       ))}
@@ -735,10 +819,14 @@ function vizNote(viz: Viz): string | null {
   if (viz.kind === 'grid') {
     const r = viz.rows < viz.rows_total ? `first ${viz.rows} of ${viz.rows_total}` : `${viz.rows}`
     const c = viz.cols < viz.cols_total ? `first ${viz.cols} of ${viz.cols_total}` : `${viz.cols}`
-    return `Rows: ${r} positions (${viz.row_labels ? 'characters' : 'top to bottom'}). Columns: ${c} numbers.`
+    const pieces = viz.row_labels?.some((t) => t.length > 1)
+    return `Rows: ${r} positions (${viz.row_labels ? (pieces ? 'word pieces' : 'characters') : 'top to bottom'}). Columns: ${c} numbers.`
   }
   if (viz.kind === 'vector' && viz.shown < viz.count) return `First ${viz.shown.toLocaleString()} of ${viz.count.toLocaleString()} numbers`
-  if (viz.kind === 'tokens') return 'Each character becomes its id number, the only thing the model actually reads.'
+  if (viz.kind === 'tokens')
+    return viz.tokens.some((t) => t.length > 1)
+      ? "The text is split into word pieces (common words whole, rare ones in parts), and each piece becomes its id number in the model's list of pieces. Those numbers are all the model actually reads."
+      : 'Each character becomes its id number, the only thing the model actually reads.'
   return null
 }
 
@@ -775,15 +863,16 @@ export function WhyView({ why, example }: { why: WhyViz; example?: PreviewExampl
     return <WhyPixels why={why} img={img} />
   }
   if (why.kind === 'tokens') {
-    const chars = Array.from(example?.text ?? '')
+    const chars = why.tokens ?? Array.from(example?.text ?? '')
+    const pieces = !!why.tokens
     return (
-      <pre className="why-text">
+      <pre className={`why-text ${pieces ? 'pieces' : ''}`}>
         {chars.slice(0, why.values.length).map((c, i) => (
-          <span key={i} style={{ background: tint(why.values[i], 0.85) }}>
-            {c === '\n' ? '↵' : c}
+          <span key={i} style={{ background: tint(why.values[i], 0.85) }} title={`${Math.round(why.values[i] * 100)}`}>
+            {pieces ? showTok(c) : c === '\n' ? '↵' : c}
           </span>
         ))}
-        <b className="why-next">{why.target === '\n' ? '↵' : why.target}</b>
+        {why.task === 'next_token' && <b className="why-next">{why.target === '\n' ? '↵' : why.target}</b>}
       </pre>
     )
   }
@@ -893,24 +982,46 @@ const CHAR_KINDS: [string, string][] = [
   ['punctuation', '#ee6aa7'],
 ]
 
-/** Every character as a point: the model places characters it treats alike close together. */
+/** Word pieces by kind. BERT-style pieces mark the parts that continue a word with ##; GPT-2-style
+ * pieces that start a word carry the space before it. */
+const pieceKind = (bert: boolean) => (t: string) =>
+  /^\[[A-Z]+\]$/.test(t) || /^\s+$/.test(t)
+    ? 4
+    : /^(##| )?\d/.test(t)
+      ? 3
+      : bert
+        ? t.startsWith('##') ? 1 : /^[A-Za-z]/.test(t) ? 0 : 5
+        : /^ ?[A-Za-z]/.test(t) ? (t.startsWith(' ') || /^[A-Z]/.test(t) ? 0 : 1) : 5
+const PIECE_KINDS: [string, string][] = [
+  ['words', '#f2994a'],
+  ['parts of words', '#5b8def'],
+  ['', ''],
+  ['numbers', '#45c486'],
+  ['spaces, markers', '#e2e8f0'],
+  ['punctuation', '#ee6aa7'],
+]
+
+/** Every character (or common word piece) as a point: the model places tokens it treats alike close together. */
 export function EmbeddingMap({ viz, size = 260 }: { viz: EmbeddingViz; size?: number }) {
   const pad = 12
   const X = (v: number) => pad + ((v + 1) / 2) * (size - 2 * pad)
   const Y = (v: number) => pad + ((1 - v) / 2) * (size - 2 * pad)
-  const present = new Set<number>(viz.tokens.map(charKind))
+  const pieces = viz.tokens.some((t) => t.length > 1)
+  const kindOf = pieces ? pieceKind(viz.tokens.some((t) => t.startsWith('##') || /^\[[A-Z]+\]$/.test(t))) : charKind
+  const KINDS = pieces ? PIECE_KINDS : CHAR_KINDS
+  const present = new Set<number>(viz.tokens.map(kindOf))
   return (
     <div className="emb-map">
       <svg width={size} height={size} className="emb-svg">
         {viz.tokens.map((t, i) => (
-          <text key={i} x={X(viz.points[i][0])} y={Y(viz.points[i][1])} fill={CHAR_KINDS[charKind(t)][1]}>
-            {t === ' ' ? '␣' : t === '\n' ? '↵' : t}
+          <text key={i} x={X(viz.points[i][0])} y={Y(viz.points[i][1])} fill={KINDS[kindOf(t)][1]} className={pieces ? 'piece' : ''}>
+            {pieces ? showTok(t).replace(/^·/, '') : t === ' ' ? '␣' : t === '\n' ? '↵' : t}
           </text>
         ))}
       </svg>
       <div className="legend">
-        {CHAR_KINDS.map(([name, color], k) =>
-          present.has(k) ? (
+        {KINDS.map(([name, color], k) =>
+          present.has(k) && name ? (
             <span key={name}>
               <i className="dot" style={{ background: color }} /> {name}
             </span>

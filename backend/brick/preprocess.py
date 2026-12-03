@@ -1,8 +1,9 @@
 """Turn raw inputs (numbers, table rows, images, text) into model-ready tensors, and model
 outputs back into readable predictions (or generated text).
 
-Self-contained on purpose (numpy, Pillow, torch only): deploy bundles ship a copy of
-this file, so a deployed model preprocesses inputs exactly like it did in training.
+Self-contained on purpose (numpy, Pillow, torch, and `tokenizers` for models downloaded from
+Hugging Face): deploy bundles ship a copy of this file, so a deployed model preprocesses inputs
+exactly like it did in training.
 """
 
 from __future__ import annotations
@@ -10,9 +11,26 @@ from __future__ import annotations
 import base64
 import io
 import math
+from pathlib import Path
 
 import numpy as np
 import torch
+
+# where "<model>/tokenizer.json" files live: next to this file in a deploy bundle (the editor points it at its models folder)
+TOKENIZER_HOME = Path(__file__).resolve().parent
+_tokenizers: dict = {}
+
+
+def get_tokenizer(spec):
+    """The model's own tokenizer (it splits text into word pieces), or None for character models."""
+    key = spec.get("tokenizer")
+    if not key:
+        return None
+    if key not in _tokenizers:
+        from tokenizers import Tokenizer
+
+        _tokenizers[key] = Tokenizer.from_file(str(Path(TOKENIZER_HOME) / key / "tokenizer.json"))
+    return _tokenizers[key]
 
 
 def _as_list(inputs):
@@ -57,10 +75,18 @@ def image_to_array(img, spec):
 
 
 def normalize_images(x: torch.Tensor, spec) -> torch.Tensor:
-    """uint8 [N, C, H, W] -> normalized float."""
+    """uint8 [N, C, H, W] -> normalized float, in the size and colors the model expects (a gray
+    image is repeated into 3 channels, a small one is scaled up)."""
+    x = x.float() / 255.0
+    if x.shape[1] == 1 and spec.get("channels", 1) == 3:
+        x = x.expand(-1, 3, -1, -1)
     mean = torch.tensor(spec["mean"], dtype=torch.float32, device=x.device).view(1, -1, 1, 1)
     std = torch.tensor(spec["std"], dtype=torch.float32, device=x.device).view(1, -1, 1, 1)
-    return (x.float() / 255.0 - mean) / std
+    x = (x - mean) / std
+    size = tuple(spec.get("size") or x.shape[-2:])
+    if tuple(x.shape[-2:]) != size:
+        x = torch.nn.functional.interpolate(x, size=size, mode="bilinear", align_corners=False)
+    return x
 
 
 def prepare(inputs, spec):
@@ -99,6 +125,10 @@ def prepare(inputs, spec):
         rows, single = _as_list(inputs)
         return torch.tensor(rows, dtype=torch.long), single
 
+    if kind == "sentences":
+        rows, single = _as_list(inputs)
+        return torch.tensor([pad_ids(encode(str(r), spec), spec) for r in rows], dtype=torch.long), single
+
     # "vector": plain numbers of a fixed shape, standardized with training statistics
     rows, single = _as_list(inputs)
     x = torch.tensor(np.asarray(rows, dtype=np.float32))
@@ -114,28 +144,47 @@ def prepare(inputs, spec):
 
 # ---------------------------------------------------------------- text (language models)
 def encode(text: str, spec) -> list[int]:
+    tok = get_tokenizer(spec)
+    if tok is not None:  # word pieces; sentence models also get their start and end markers ([CLS] … [SEP])
+        return tok.encode(text, add_special_tokens=bool(spec.get("special"))).ids
     stoi = {c: i for i, c in enumerate(spec["vocab"])}
     unknown = spec.get("unknown")
     return [stoi[c] if c in stoi else unknown for c in text if c in stoi or unknown is not None]
 
 
-def decode(ids, spec) -> str:
+def decode(ids, spec, skip_special: bool = False) -> str:
+    tok = get_tokenizer(spec)
+    if tok is not None:
+        return tok.decode([int(i) for i in ids], skip_special_tokens=skip_special)
     vocab = spec["vocab"]
     return "".join(vocab[i] for i in ids)
+
+
+def pad_ids(ids: list[int], spec) -> list[int]:
+    """Cut or pad a sentence to the model's fixed length (keeping its end marker when it's cut)."""
+    ctx, pad = int(spec["context"]), int(spec.get("pad") or 0)
+    if len(ids) > ctx:
+        ids = ids[: ctx - 1] + ids[-1:] if spec.get("special") else ids[:ctx]
+    return ids + [pad] * (ctx - len(ids))
 
 
 @torch.no_grad()
 def generate(model, spec, prompt: str = "", max_new_tokens: int = 200, temperature: float = 0.8, top_k: int = 0,
              generator=None) -> str:
-    """Write text one character at a time: predict the next character, append it, repeat.
+    """Write text one token at a time (a character, or a word piece for downloaded models):
+    predict the next token, append it, repeat.
 
-    The model always sees a full window of `context` characters. Shorter text is padded on the
+    The model always sees a full window of `context` tokens. Shorter text is padded on the
     right; with causal attention the padding can't influence earlier positions, so we read the
-    prediction at the last real character."""
+    prediction at the last real token."""
     ctx = int(spec["context"])
     vocab = spec["vocab"]
-    pad = vocab.index(" ") if " " in vocab else 0
-    ids = encode(prompt, spec) or [vocab.index("\n") if "\n" in vocab else pad]
+    if get_tokenizer(spec) is not None:
+        pad = 0
+        ids = encode(prompt, spec) or encode("\n", spec) or [0]
+    else:
+        pad = vocab.index(" ") if " " in vocab else 0
+        ids = encode(prompt, spec) or [vocab.index("\n") if "\n" in vocab else pad]
     device = next((p.device for p in model.parameters()), torch.device("cpu"))
     x = torch.full((1, ctx), pad, dtype=torch.long, device=device)
     out: list[int] = []

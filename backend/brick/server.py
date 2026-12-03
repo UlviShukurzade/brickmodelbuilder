@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-from . import datasets, deploy, live, preview, store, templates  # noqa: E402
+from . import datasets, deploy, hub, live, preview, store, templates  # noqa: E402
 from .codegen import generate_code  # noqa: E402
 from .graph import CompileError, analyze  # noqa: E402
 from .layers import catalog  # noqa: E402
@@ -67,9 +67,42 @@ def _check(graph: dict, info: dict | None) -> dict:
     if info:
         res["dataset"] = info
         _softmax_hint(graph, res, info)
+        _own_answers(graph, res, info)
+        if info.get("vocab_size"):
+            _vocab_check(graph, res, info)
         if info.get("task") == "next_token":
             _text_checks(graph, res, info)
+        res["ok"] = not res["issues"] and not any(v.get("error") for v in res["nodes"].values())
     return res
+
+
+def _own_answers(graph: dict, res: dict, info: dict) -> None:
+    """A downloaded model whose last brick still gives its own answers (e.g. ImageNet's 1,000 kinds of
+    things) isn't broken: it works, it just answers a different question. Say how to fine-tune it."""
+    out = next((n for n in graph["nodes"] if n["type"] == "Output"), None)
+    rep = res["nodes"].get(out["id"]) if out else None
+    shape, want = (rep or {}).get("shape"), info["output_shape"]
+    if not rep or not rep.get("error") or not shape or len(shape) != 1 or shape == want:
+        return
+    own = hub.own_labels(graph, shape[-1])
+    if own:
+        rep["error"] = None
+        rep["warning"] = (f"Still answers with {own[1]}'s own {len(own[0]):,} labels. To teach it {info['name']}'s "
+                          f"{want[-1]} classes, set the last Linear to {want[-1]} units: only that brick starts fresh, "
+                          f"the rest keeps what it learned.")
+        res["fine_tune"] = {"model": own[1], "labels": len(own[0]), "classes": want[-1]}
+
+
+def _vocab_check(graph: dict, res: dict, info: dict) -> None:
+    vocab = info["vocab_size"]
+    units = f"word pieces ({info['tokenizer']}'s tokens)" if info.get("tokenizer") else "different characters"
+    for n in graph["nodes"]:
+        rep = res["nodes"].get(n["id"])
+        if not rep or rep.get("error") or rep.get("shape") is None or n["type"] != "Embedding":
+            continue
+        if int((n.get("params") or {}).get("num_embeddings", 0)) < vocab:
+            rep["error"] = (f"{info['name']} uses {vocab:,} {units}, but this Embedding only has room for "
+                            f"{(n.get('params') or {}).get('num_embeddings')}. Set Vocabulary size to {vocab}.")
 
 
 @app.post("/api/analyze")
@@ -78,18 +111,14 @@ def post_analyze(req: GraphReq):
 
 
 def _text_checks(graph: dict, res: dict, info: dict) -> None:
-    """Language models: the vocabulary must fit, and no layer may peek at the next character."""
-    vocab = info["vocab_size"]
+    """Language models: no layer may peek at the next character (or word piece)."""
     for n in graph["nodes"]:
         rep = res["nodes"].get(n["id"])
         if not rep or rep.get("error") or rep.get("shape") is None:
             continue  # broken or not part of the model
         p = n.get("params") or {}
         err = None
-        if n["type"] == "Embedding" and int(p.get("num_embeddings", 0)) < vocab:
-            err = (f"{info['name']} uses {vocab} different characters, but this Embedding only has room for "
-                   f"{p.get('num_embeddings')}. Set Vocabulary size to {vocab}.")
-        elif n["type"] in ("SelfAttention", "TransformerBlock") and not p.get("causal"):
+        if n["type"] in ("SelfAttention", "TransformerBlock") and not p.get("causal"):
             err = ("Turn on Causal. When predicting the next character, each position must not see the characters "
                    "after it, or the model just copies the answer and learns nothing.")
         elif n["type"] in ("LSTM", "GRU") and p.get("bidirectional"):
@@ -195,6 +224,37 @@ def create_project(body: dict = Body(...)):
     return store.save_project(project)
 
 
+@app.post("/api/projects/from-model")
+def create_project_from_model(body: dict = Body(...)):
+    """A new project that starts from a downloaded model, every brick carrying what it learned."""
+    try:
+        p = hub.project(body.get("model") or "")
+    except hub.Unsupported as e:
+        bad(str(e))
+    p["training"] = {**DEFAULT_CONFIG, **p["training"]}
+    return store.save_project(p)
+
+
+# ---------------------------------------------------------------- downloaded models
+@app.get("/api/models")
+def get_models():
+    return hub.list_models()
+
+
+@app.post("/api/models")
+def download_model(body: dict = Body(...)):
+    """Start downloading a model from Hugging Face (poll GET /api/models/status to follow it)."""
+    try:
+        return hub.start(body.get("repo") or "")
+    except hub.Unsupported as e:
+        bad(str(e))
+
+
+@app.get("/api/models/status")
+def model_status(repo: str):
+    return {"repo": repo, "key": hub.key_for(repo), **hub.status(repo)}
+
+
 @app.get("/api/projects/{pid}")
 def get_project(pid: str):
     return store.get_project(pid) or bad("Project not found", 404)
@@ -270,6 +330,9 @@ def start_run(req: RunReq):
     if not res["ok"]:
         msgs = res["issues"] + [v["error"] for v in res["nodes"].values() if v.get("error")]
         bad("Fix the model first: " + " ".join(msgs[:3]))
+    if res.get("fine_tune"):
+        out = next(n["id"] for n in graph["nodes"] if n["type"] == "Output")
+        bad(res["nodes"][out]["warning"])
     cfg = {**DEFAULT_CONFIG, **(project.get("training") or {}), **(req.config or {})}
     run = manager.start(project, graph, ds, cfg)
     return run.summary()
@@ -341,7 +404,7 @@ def deployments():
 
 def _public_spec(spec: dict) -> dict:
     keep = ("kind", "task", "class_names", "input_shape", "input_dtype", "channels", "size", "background", "shape", "target",
-            "prompt", "context")
+            "prompt", "context", "tokenizer")
     out = {k: spec.get(k) for k in keep if k in spec}
     if spec.get("kind") == "tabular":
         out["numeric"] = {k: v for k, v in spec["numeric"].items()}

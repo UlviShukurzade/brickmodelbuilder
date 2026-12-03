@@ -115,7 +115,10 @@ function Canvas() {
         const zoom = 0.85
         const card = useStore.getState().previewOn ? 270 : 0
         const w = wrapRef.current.clientWidth - card
-        setViewport({ x: card + w / 2 - ((minX + maxX) / 2) * zoom - 90 * zoom, y: 40 - minY * zoom, zoom })
+        // narrow enough: centered. Wider (a downloaded model laid out in columns): start at its left edge, where the data comes in
+        const fits = (maxX - minX + 160) * zoom < w
+        const x = fits ? card + w / 2 - ((minX + maxX) / 2) * zoom - 90 * zoom : card + 24 - minX * zoom
+        setViewport({ x, y: 40 - minY * zoom, zoom })
       }
     }, 60)
     return () => clearTimeout(t)

@@ -3,7 +3,15 @@ import { api, type DatasetEntry } from '../api'
 import { useStore } from '../store'
 import { Modal, Spinner } from './ui'
 
-const KIND_LABEL: Record<string, string> = { vector: 'Points', image: 'Images', tabular: 'Table', csv: 'Table', images: 'Images', text: 'Text' }
+const KIND_LABEL: Record<string, string> = {
+  vector: 'Points',
+  image: 'Images',
+  tabular: 'Table',
+  csv: 'Table',
+  images: 'Images',
+  text: 'Text',
+  sentences: 'Sentences',
+}
 const TASK_LABEL: Record<string, string> = { next_token: 'writes text' }
 
 function Preview({ d }: { d: DatasetEntry }) {
@@ -31,7 +39,7 @@ function Preview({ d }: { d: DatasetEntry }) {
       </svg>
     )
   }
-  if (d.kind === 'text') {
+  if (d.kind === 'text' || d.kind === 'sentences') {
     const widths = [86, 70, 92, 54, 80, 66, 88, 40]
     return (
       <svg viewBox="0 0 100 100" className="ds-preview">

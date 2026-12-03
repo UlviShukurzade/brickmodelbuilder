@@ -35,6 +35,7 @@ class NodeReport:
     params: int = 0
     error: str | None = None
     warning: str | None = None
+    pretrained: dict | None = None  # {"from": model name, "state": kept | resized | gone} for downloaded bricks
 
 
 @dataclass
@@ -120,13 +121,16 @@ def _topo(nodes: dict[str, dict], incoming: dict[str, list[str]], outgoing: dict
 
 def compile_graph(graph: dict, input_shape: Shape | None = None, input_dtype: str | None = None,
                   device: str = "meta", expected_output: Shape | None = None,
-                  seed: int | None = None) -> tuple[GraphModule | None, Analysis, list[Step]]:
+                  seed: int | None = None, pretrained: bool = True) -> tuple[GraphModule | None, Analysis, list[Step]]:
     """Build the model. `device="meta"` infers shapes without allocating any weights,
     so analyzing huge models while editing is instant. Returns (module, analysis, steps);
     module is None when the graph has errors.
 
     With `seed`, every brick's random starting weights depend only on the seed and the brick's
-    own id, so editing one brick never reshuffles the weights of the others (used by previews)."""
+    own id, so editing one brick never reshuffles the weights of the others (used by previews).
+
+    Bricks that come from a downloaded model start from its learned numbers instead, for as long as
+    they still fit (with `pretrained`; on the meta device that is only checked)."""
     an = Analysis()
     raw_nodes = [n for n in graph.get("nodes", []) if n.get("type") in REGISTRY or n.get("type") in ("Input", "Output")]
     nodes = {n["id"]: n for n in raw_nodes}
@@ -246,7 +250,16 @@ def compile_graph(graph: dict, input_shape: Shape | None = None, input_dtype: st
         if seed is not None:
             torch.manual_seed(seed * 1_000_003 + zlib.crc32(nid.encode()))
         try:
-            mod, code = _build(brick, params, in_shapes, dev)
+            mod = None
+            key = node.get("pretrained") if pretrained and dev.type != "meta" else None
+            if key:  # its numbers will come from the download: skip making random ones first (big models open faster)
+                from . import hub
+
+                shell, code = _build(brick, params, in_shapes, torch.device("meta"))
+                if hub.fits(key, nid, shell):
+                    mod = shell.to_empty(device=dev)
+            if mod is None:
+                mod, code = _build(brick, params, in_shapes, dev)
             mod.eval()
             with torch.no_grad():
                 out = _run(mod, [values[u] for u in ups], dev, brick, params, in_shapes)
@@ -274,6 +287,11 @@ def compile_graph(graph: dict, input_shape: Shape | None = None, input_dtype: st
         steps.append(Step(name, nid, node["type"], params, [names[u] for u in ups], code, mod))
 
     an.total_params = sum(r.params for r in an.nodes.values())
+    if any(n.get("pretrained") for n in nodes.values()):
+        from . import hub
+
+        for nid, rep_ in hub.apply(steps, graph, load=pretrained and dev.type != "meta").items():
+            an.nodes[nid].pretrained = rep_
     if not an.ok or out_node["id"] not in names:
         return None, an, steps
 
@@ -304,8 +322,10 @@ def _run(mod, xs, dev, brick, params, in_shapes):
     return cpu_mod, cpu_mod(*cpu_xs)
 
 
-def build_model(graph: dict, input_shape: Shape, input_dtype: str, expected_output: Shape | None = None) -> tuple[GraphModule, Analysis, list[Step]]:
-    gm, an, steps = compile_graph(graph, input_shape, input_dtype, device="cpu", expected_output=expected_output)
+def build_model(graph: dict, input_shape: Shape, input_dtype: str, expected_output: Shape | None = None,
+                pretrained: bool = True) -> tuple[GraphModule, Analysis, list[Step]]:
+    gm, an, steps = compile_graph(graph, input_shape, input_dtype, device="cpu", expected_output=expected_output,
+                                  pretrained=pretrained)
     if gm is None:
         raise CompileError(an)
     return gm, an, steps

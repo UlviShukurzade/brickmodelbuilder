@@ -511,8 +511,12 @@ export default function TrainView() {
                 <div className="ds-name">{info.name}</div>
                 <div className="muted small">
                   {info.task === 'next_token'
-                    ? `language model · ${info.vocab_size} different characters · ${fmtNum(info.characters ?? 0)} characters of text`
-                    : `${info.task} · input ${fmtShape(info.input_shape)} → ${info.task === 'classification' ? `${info.output_shape[0]} classes` : 'a number'}`}
+                    ? info.tokenizer
+                      ? `language model · ${fmtNum(info.characters ?? 0)} characters of text, split into ${info.tokenizer}'s ${fmtNum(info.vocab_size ?? 0)} word pieces`
+                      : `language model · ${info.vocab_size} different characters · ${fmtNum(info.characters ?? 0)} characters of text`
+                    : info.kind === 'sentences'
+                      ? `sentences → ${info.output_shape[0]} classes · split into ${info.tokenizer ? `${info.tokenizer}'s word pieces` : 'characters'}`
+                      : `${info.task} · input ${fmtShape(info.input_shape)} → ${info.task === 'classification' ? `${info.output_shape[0]} classes` : 'a number'}`}
                 </div>
               </div>
               <button className="btn small ghost" onClick={() => setPicker(true)} disabled={running}>
@@ -525,9 +529,18 @@ export default function TrainView() {
             </button>
           )}
           <CsvOptions />
-          {ds && info?.kind === 'text' && (
+          {ds?.prepare && info?.kind === 'image' && (
+            <div className="callout info">
+              Pictures are resized to {ds.prepare.size}×{ds.prepare.size} and their colors adjusted the way the downloaded model saw its own
+              training photos.
+            </div>
+          )}
+          {ds && (info?.kind === 'text' || info?.kind === 'sentences') && (
             <div className="card">
-              <Field label="Context length" help="How many characters the model reads at once. Longer remembers more but trains slower.">
+              <Field
+                label="Context length"
+                help={`How many ${info.tokenizer ? 'word pieces' : 'characters'} the model reads at once. Longer remembers more but trains slower.`}
+              >
                 <select
                   value={ds.context ?? 64}
                   disabled={running}
@@ -535,14 +548,14 @@ export default function TrainView() {
                 >
                   {[32, 64, 128, 256].map((v) => (
                     <option key={v} value={v}>
-                      {v} characters
+                      {v} {info.tokenizer ? 'word pieces' : 'characters'}
                     </option>
                   ))}
                 </select>
               </Field>
             </div>
           )}
-          {ds?.id.startsWith('images:') && (
+          {ds?.id.startsWith('images:') && !ds.prepare && (
             <div className="card">
               <Field label="Image size" help="Images are resized to a square of this size">
                 <select value={ds.image_size ?? 64} onChange={(e) => useStore.getState().setDataset({ ...ds, image_size: parseInt(e.target.value) })}>

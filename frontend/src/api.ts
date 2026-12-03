@@ -23,18 +23,20 @@ export type BrickSpec = {
 
 export type Catalog = { categories: string[]; bricks: BrickSpec[] }
 
-export type GraphNode = { id: string; type: string; params: Record<string, unknown>; position: { x: number; y: number } }
+/** `pretrained`: the downloaded model this brick's starting numbers come from (it keeps them while its size fits). */
+export type GraphNode = { id: string; type: string; params: Record<string, unknown>; position: { x: number; y: number }; pretrained?: string }
 export type GraphEdge = { id?: string; source: string; target: string }
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 
 export type Task = 'classification' | 'regression' | 'next_token'
 
-export type NodeReport = { shape: number[] | null; params: number; error: string | null; warning: string | null }
+export type PretrainedState = { from: string; state: 'kept' | 'resized' | 'gone' }
+export type NodeReport = { shape: number[] | null; params: number; error: string | null; warning: string | null; pretrained?: PretrainedState | null }
 
 export type DatasetInfo = {
   id: string
   name: string
-  kind: 'vector' | 'image' | 'tabular' | 'tokens' | 'text'
+  kind: 'vector' | 'image' | 'tabular' | 'tokens' | 'text' | 'sentences'
   task: Task
   input_shape: number[]
   input_dtype: 'float' | 'long'
@@ -43,9 +45,10 @@ export type DatasetInfo = {
   target?: string
   features?: string[]
   dropped?: string[]
-  vocab_size?: number // text: number of different characters
-  context?: number // text: characters the model reads at once
+  vocab_size?: number // text: number of different characters (or word pieces)
+  context?: number // text: characters (or word pieces) the model reads at once
   characters?: number
+  tokenizer?: string | null // the downloaded model whose word pieces the text is split into
 }
 
 export type Analysis = {
@@ -56,9 +59,20 @@ export type Analysis = {
   output_shape: number[] | null
   nodes: Record<string, NodeReport>
   dataset?: DatasetInfo
+  fine_tune?: { model: string; labels: number; classes: number } // a downloaded model still giving its own answers
 }
 
-export type DatasetConfig = { id: string; target?: string; task?: string; exclude?: string[]; image_size?: number; context?: number }
+/** `prepare` and `tokenizer`: what a downloaded model needs (its picture size and colors, its word pieces). */
+export type DatasetConfig = {
+  id: string
+  target?: string
+  task?: string
+  exclude?: string[]
+  image_size?: number
+  context?: number
+  prepare?: { size: number; mean: number[]; std: number[] }
+  tokenizer?: string
+}
 
 export type ColumnInfo = { name: string; numeric: boolean; unique: number; missing: number; sample: string[] }
 
@@ -107,6 +121,21 @@ export type Project = {
 }
 
 export type ProjectSummary = Pick<Project, 'id' | 'name' | 'updated' | 'created' | 'dataset'>
+
+/** A model on Hugging Face that Brick can open as bricks. */
+export type HubModel = {
+  repo: string
+  key: string
+  name: string
+  family: string
+  subtitle: string
+  description: string
+  size: string
+  state: 'none' | 'checking' | 'downloading' | 'converting' | 'ready' | 'error'
+  done?: number
+  total?: number
+  error?: string
+}
 
 export type Template = {
   id: string
@@ -176,7 +205,7 @@ export type RunState = RunSummary & {
 }
 
 export type PublicSpec = {
-  kind: 'vector' | 'image' | 'tabular' | 'tokens' | 'text'
+  kind: 'vector' | 'image' | 'tabular' | 'tokens' | 'text' | 'sentences'
   task: Task
   prompt?: string
   context?: number
@@ -189,6 +218,7 @@ export type PublicSpec = {
   target?: string
   numeric?: Record<string, [number, number]>
   categorical?: Record<string, string[]>
+  tokenizer?: string | null
 }
 
 export type Deployment = {
@@ -242,8 +272,19 @@ export type Viz = MapsViz | GridViz | VectorViz | SeriesViz | TokensViz
 export type AttentionViz = { heads: number; size: number; size_total: number; data: string } // uint8, weight × 255
 
 export type PreviewPrediction =
-  | { kind: 'probs'; labels: string[]; probs: number[]; target: number; chance: number }
-  | { kind: 'next'; guesses: string; top: { char: string; p: number }[]; target: string; chance: number; accuracy: number | null }
+  | { kind: 'probs'; labels: string[]; probs: number[]; target: number; chance: number } // target -1: typed, no known answer
+  | {
+      kind: 'next'
+      guesses: string
+      top: { char: string; p: number }[]
+      target: string
+      chance: number
+      accuracy: number | null
+      guess_tokens?: string[] // word pieces, lined up piece by piece
+      target_tokens?: string[]
+      read_tokens?: string[]
+    }
+  | { kind: 'own'; model: string; count: number; top: { label: string; p: number }[]; answer: string | null; classes: number }
   | { kind: 'value'; predicted: number[]; actual: number[] }
   | { kind: 'mismatch'; expected: number; got: number[] }
 
@@ -271,7 +312,7 @@ export type LearnedViz = FiltersViz | EmbeddingViz | DeepFiltersViz
 type WhyBase = { target: string | null; task: Task }
 export type WhyViz =
   | (WhyBase & { kind: 'pixels'; h: number; w: number; scale: number; data: string }) // int8
-  | (WhyBase & { kind: 'tokens'; values: number[] }) // one per character, max |v| = 1
+  | (WhyBase & { kind: 'tokens'; values: number[]; tokens?: string[] }) // one per character (or word piece), max |v| = 1
   | (WhyBase & { kind: 'fields'; names: string[]; values: number[] })
   | (WhyBase & { kind: 'series'; values: number[] })
 
@@ -314,7 +355,7 @@ export type Mistakes =
   | { kind: 'misses'; count: number; total: number; typical: number; items: { index: number; guess: number; answer: number; off: number; thumb: MistakeThumb }[] }
 
 export type PreviewExample = {
-  kind: 'image' | 'text' | 'tabular' | 'point' | 'series' | string
+  kind: 'image' | 'text' | 'sentence' | 'tabular' | 'point' | 'series' | string
   channels?: number
   h?: number
   w?: number
@@ -342,6 +383,9 @@ export type Preview = {
   plane?: PlaneInfo | null
   live?: LiveInfo
   race?: RaceInfo // the pinned model A, learning alongside
+  pretrained?: { models: string[]; kept: number; fresh: number; bricks: number } | null // bricks starting from a download
+  tokens?: 'characters' | 'word pieces' | null
+  why_paused?: boolean // big models explain their guess only while paused
 }
 
 /** Race: the pinned model ("A") learning alongside yours, on the same batches. */
@@ -393,6 +437,11 @@ export const api = {
     download = false,
     race: Graph | null = null,
   ) => req<PreviewResponse>('POST', '/api/live', { session, graph, dataset, ...opts, steps, config, download, race }),
+
+  models: () => req<HubModel[]>('GET', '/api/models'),
+  downloadModel: (repo: string) => req<HubModel>('POST', '/api/models', { repo }),
+  modelStatus: (repo: string) => req<HubModel>('GET', `/api/models/status?repo=${encodeURIComponent(repo)}`),
+  createFromModel: (model: string) => req<Project>('POST', '/api/projects/from-model', { model }),
 
   projects: () => req<ProjectSummary[]>('GET', '/api/projects'),
   project: (id: string) => req<Project>('GET', `/api/projects/${id}`),

@@ -16,7 +16,8 @@ import {
   type TrainConfig,
 } from './api'
 
-export type BrickData = { brick: string; params: Record<string, unknown> }
+/** `pretrained`: the downloaded model this brick starts from (see GraphNode). */
+export type BrickData = { brick: string; params: Record<string, unknown>; pretrained?: string }
 export type BrickNode = Node<BrickData, 'brick'>
 
 export type Tab = 'build' | 'train' | 'deploy'
@@ -63,6 +64,7 @@ type State = {
   redo: () => void
   addBrick: (type: string, position?: { x: number; y: number }, after?: string | null) => string
   updateParams: (id: string, params: Record<string, unknown>) => void
+  startFresh: (id: string) => void
   deleteNodes: (ids: string[]) => void
   setGraph: (g: Graph) => void
   autoLayout: () => void
@@ -107,7 +109,7 @@ export function toFlow(g: Graph): { nodes: BrickNode[]; edges: Edge[] } {
       id: n.id,
       type: 'brick',
       position: n.position ?? { x: 0, y: 0 },
-      data: { brick: n.type, params: n.params ?? {} },
+      data: n.pretrained ? { brick: n.type, params: n.params ?? {}, pretrained: n.pretrained } : { brick: n.type, params: n.params ?? {} },
     })),
     edges: g.edges.map((e, i) => ({ id: e.id ?? `e${i}-${e.source}-${e.target}`, source: e.source, target: e.target })),
   }
@@ -120,6 +122,7 @@ export function fromFlow(nodes: BrickNode[], edges: Edge[]): Graph {
       type: n.data.brick,
       params: n.data.params,
       position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
+      ...(n.data.pretrained ? { pretrained: n.data.pretrained } : {}),
     })),
     edges: edges.map((e) => ({ id: e.id, source: e.source, target: e.target })),
   }
@@ -263,6 +266,17 @@ export const useStore = create<State>((set, get) => ({
     })
   },
 
+  startFresh: (id) => {
+    get().checkpoint()
+    set({
+      nodes: get().nodes.map((n) => {
+        if (n.id !== id) return n
+        const { pretrained: _drop, ...data } = n.data // eslint-disable-line @typescript-eslint/no-unused-vars
+        return { ...n, data }
+      }),
+    })
+  },
+
   deleteNodes: (ids) => {
     get().checkpoint()
     const del = new Set(ids)
@@ -321,6 +335,13 @@ export const useStore = create<State>((set, get) => ({
   setDataset: async (cfg) => {
     const p = get().project
     if (!p) return
+    // a downloaded model keeps needing its picture size and colors, or its word pieces, whatever the data
+    if (cfg && p.dataset) {
+      const keep: Partial<DatasetConfig> = {}
+      if (p.dataset.prepare && cfg.prepare === undefined) keep.prepare = p.dataset.prepare
+      if (p.dataset.tokenizer && cfg.tokenizer === undefined) keep.tokenizer = p.dataset.tokenizer
+      cfg = { ...cfg, ...keep }
+    }
     const sameData = p.dataset?.id === cfg?.id
     set({ project: { ...p, dataset: cfg }, ...(sameData ? {} : freshPreview) })
     if (!cfg) {

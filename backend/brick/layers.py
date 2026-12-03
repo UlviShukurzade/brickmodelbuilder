@@ -164,13 +164,15 @@ def _conv2d(p: dict, s: list[Shape]):
     need_rank(s[0], (3,), "an image-like input [channels, height, width]",
               "If you flattened earlier, remove the Flatten or add a Reshape.")
     cin, cout, k, st = s[0][0], int(p["out_channels"]), int(p["kernel_size"]), int(p["stride"])
-    pad = _pad(p, k)
+    pad, bias = _pad(p, k), bool(p.get("bias", True))
     kw = {"kernel_size": k}
     if st != 1:
         kw["stride"] = st
     if pad:
         kw["padding"] = pad
-    return nn.Conv2d(cin, cout, k, stride=st, padding=pad), call("nn.Conv2d", cin, cout, **kw)
+    if not bias:
+        kw["bias"] = False
+    return nn.Conv2d(cin, cout, k, stride=st, padding=pad, bias=bias), call("nn.Conv2d", cin, cout, **kw)
 
 
 CONV_PARAMS = [
@@ -178,6 +180,7 @@ CONV_PARAMS = [
     P("kernel_size", "int", 3, "Kernel size", min=1),
     P("stride", "int", 1, min=1),
     P("padding", "choice", "same", choices=["same", "valid"], help="'same' keeps height/width (at stride 1); 'valid' shrinks them."),
+    P("bias", "bool", True, help="One extra learned number per filter. Often off when a Batch Norm follows, since it cancels it anyway."),
 ]
 
 register(Brick(
@@ -191,13 +194,15 @@ def _conv1d(p: dict, s: list[Shape]):
     positive(p, "out_channels", "kernel_size", "stride")
     need_rank(s[0], (2,), "a sequence input [channels, length]")
     cin, cout, k, st = s[0][0], int(p["out_channels"]), int(p["kernel_size"]), int(p["stride"])
-    pad = _pad(p, k)
+    pad, bias = _pad(p, k), bool(p.get("bias", True))
     kw = {"kernel_size": k}
     if st != 1:
         kw["stride"] = st
     if pad:
         kw["padding"] = pad
-    return nn.Conv1d(cin, cout, k, stride=st, padding=pad), call("nn.Conv1d", cin, cout, **kw)
+    if not bias:
+        kw["bias"] = False
+    return nn.Conv1d(cin, cout, k, stride=st, padding=pad, bias=bias), call("nn.Conv1d", cin, cout, **kw)
 
 
 register(Brick(
@@ -229,15 +234,21 @@ def _pool(cls_name: str):
         need_rank(s[0], (3,), "an image-like input [channels, height, width]")
         k = int(p["kernel_size"])
         st = int(p.get("stride") or 0) or k
-        if s[0][1] < k or s[0][2] < k:
+        pad = int(p.get("padding") or 0)
+        if pad < 0 or pad > k // 2:
+            raise BrickError(f"Padding can be at most half the window ({k // 2} for a {k}×{k} window).")
+        if s[0][1] + 2 * pad < k or s[0][2] + 2 * pad < k:
             raise BrickError(f"Image {s[0][1]}×{s[0][2]} is smaller than the {k}×{k} pooling window.")
         cls = getattr(nn, cls_name)
         kw = {"kernel_size": k} if st == k else {"kernel_size": k, "stride": st}
-        return cls(k, stride=st), call(f"nn.{cls_name}", **kw)
+        if pad:
+            kw["padding"] = pad
+        return cls(k, stride=st, padding=pad), call(f"nn.{cls_name}", **kw)
     return make
 
 
-POOL_PARAMS = [P("kernel_size", "int", 2, "Window", min=1), P("stride", "int", 0, help="0 = same as window.", min=0)]
+POOL_PARAMS = [P("kernel_size", "int", 2, "Window", min=1), P("stride", "int", 0, help="0 = same as window.", min=0),
+               P("padding", "int", 0, min=0, help="A border added around the image first, so the window can also sit on the edges.")]
 
 register(Brick("MaxPool2d", "Max Pool", "Pooling",
                "Downsamples an image by keeping the largest value in each window (2 halves height and width).",
@@ -454,12 +465,21 @@ register(Brick("SelfAttention", "Self-Attention", "Sequence",
                make=_attn, helper="SelfAttention"))
 
 
+ACTIVATIONS = ("relu", "gelu", "gelu_tanh")
+
+
 def _transformer(p: dict, s: list[Shape]):
     positive(p, "nhead", "dim_feedforward")
     need_rank(s[0], (2,), "a sequence [length, dim]")
     d, h, ff, dr = s[0][1], int(p["nhead"]), int(p["dim_feedforward"]), float(p.get("dropout", 0.1))
     if d % h:
         raise BrickError(f"Vector size {d} must be divisible by the number of heads ({h}).")
+    norm_first, act = bool(p.get("norm_first")), p.get("activation") or "relu"
+    if act not in ACTIVATIONS:
+        raise BrickError(f"Activation must be one of {', '.join(ACTIVATIONS)}.")
+    if norm_first or act != "relu":  # the options GPT-2 and BERT-style models need
+        kw = dict(dim_feedforward=ff, dropout=dr, causal=bool(p.get("causal")), norm_first=norm_first, activation=act)
+        return M.TransformerLayer(d, h, **kw), call("TransformerLayer", d, h, **kw)
     if p.get("causal"):  # same weights as the plain block, plus a mask that hides later positions
         mod = M.CausalTransformerLayer(d, h, dim_feedforward=ff, dropout=dr, batch_first=True)
         return mod, call("CausalTransformerLayer", d, h, dim_feedforward=ff, dropout=dr, batch_first=True)
@@ -470,7 +490,13 @@ def _transformer(p: dict, s: list[Shape]):
 register(Brick("TransformerBlock", "Transformer Block", "Sequence",
                "A full transformer block: self-attention + feed-forward, with residuals and LayerNorm.",
                params=[P("nhead", "int", 4, "Heads", min=1), P("dim_feedforward", "int", 256, "Feed-forward size", min=1),
-                       P("dropout", "float", 0.1, min=0, max=0.9), CAUSAL],
+                       P("dropout", "float", 0.1, min=0, max=0.9), CAUSAL,
+                       P("norm_first", "bool", False, "Normalize first",
+                         help="Layer Norm before attention and before the feed-forward part, instead of after (as in GPT-2). "
+                              "Deep stacks of blocks learn more steadily this way."),
+                       P("activation", "choice", "relu", choices=["relu", "gelu", "gelu_tanh"],
+                         help="The bend inside the feed-forward part. BERT-style models use gelu, GPT-2 uses gelu_tanh "
+                              "(almost the same curve, computed a faster way).")],
                make=_transformer))
 
 
@@ -488,6 +514,11 @@ register(Brick("PositionalEmbedding", "Positions", "Sequence",
                params=[P("max_len", "int", 512, "Max length", min=1)], make=_positions, helper="LearnedPositions"))
 
 
+def _seqpool_expr(v: list[str], p: dict) -> str:
+    mode = p.get("mode")
+    return f"{v[0]}.amax(dim=1)" if mode == "max" else f"{v[0]}[:, 0]" if mode == "first" else f"{v[0]}.mean(dim=1)"
+
+
 def _seqpool(p: dict, s: list[Shape]):
     need_rank(s[0], (2,), "a sequence [length, features]")
     mode = p.get("mode", "mean")
@@ -496,8 +527,10 @@ def _seqpool(p: dict, s: list[Shape]):
 
 register(Brick("SequencePool", "Sequence Pool", "Sequence",
                "Collapses a sequence into one vector by averaging (or max) over its steps: [seq, dim] → [dim].",
-               params=[P("mode", "choice", "mean", choices=["mean", "max"])], make=_seqpool,
-               expr=lambda v, p: f"{v[0]}.amax(dim=1)" if p.get("mode") == "max" else f"{v[0]}.mean(dim=1)"))
+               params=[P("mode", "choice", "mean", choices=["mean", "max", "first"],
+                         help="'first' keeps only the first position. BERT-style models put a special [CLS] token there "
+                              "and learn to gather what the whole sentence means into it.")],
+               make=_seqpool, expr=_seqpool_expr))
 
 
 CATEGORY_ORDER = ["Data", "Dense", "Convolution", "Pooling", "Activation", "Normalization", "Shape", "Merge", "Sequence"]

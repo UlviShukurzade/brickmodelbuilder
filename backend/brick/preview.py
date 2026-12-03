@@ -19,9 +19,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from . import datasets
+from . import datasets, hub
 from .graph import compile_graph
-from .preprocess import decode, encode
+from .preprocess import decode, encode, pad_ids
 
 MAX_MAPS = 16      # feature maps sent per brick (the first ones, so they stay comparable across examples)
 MAX_SIDE = 32      # height/width cap per map
@@ -96,6 +96,8 @@ def _describe_example(data: datasets.Prepared, x_raw: torch.Tensor, y: torch.Ten
         out.update(kind="image", channels=a.shape[0], h=a.shape[1], w=a.shape[2], data=_b64(a.transpose(1, 2, 0)))
     elif kind == "text":
         out.update(text=decode(x_raw.tolist(), spec))
+    elif kind == "sentences":
+        out.update(kind="sentence", text=decode(x_raw.tolist(), spec, skip_special=True))
     elif kind == "tabular":
         v = x_raw.numpy()
         fields, i = [], 0
@@ -120,8 +122,9 @@ def _describe_example(data: datasets.Prepared, x_raw: torch.Tensor, y: torch.Ten
     if task == "classification":
         names = info.get("class_names") or []
         idx = int(y)
-        out["label"] = names[idx] if idx < len(names) else str(idx)
-        out["label_index"] = idx
+        if idx >= 0:  # typed sentences have no known answer
+            out["label"] = names[idx] if idx < len(names) else str(idx)
+            out["label_index"] = idx
     elif task == "regression":
         val = y.float().numpy().reshape(-1)
         if spec.get("target_mean") is not None:
@@ -138,12 +141,23 @@ def _stats(a: np.ndarray) -> dict:
             "zeros": _r((a == 0).mean(), 3), "count": int(a.size)}
 
 
+def _shrink(m: np.ndarray) -> np.ndarray:
+    """[k, h, w] -> at most MAX_SIDE per side, averaging blocks of pixels (big maps are shown whole, just coarser)."""
+    h, w = m.shape[1:]
+    f = math.ceil(max(h, w) / MAX_SIDE)
+    if f <= 1:
+        return m
+    hh, ww = -(-h // f) * f, -(-w // f) * f
+    p = np.pad(m, ((0, 0), (0, hh - h), (0, ww - w)), mode="edge")
+    return p.reshape(m.shape[0], hh // f, f, ww // f, f).mean((2, 4))
+
+
 def _viz(a: np.ndarray, labels: list[str] | None = None, row_labels: list[str] | None = None) -> dict:
     """One example's tensor (no batch dimension) -> a compact picture description."""
     if a.ndim == 3:  # [maps, height, width]
         c, h, w = a.shape
         k = min(c, MAX_MAPS)
-        m = a[:k, :MAX_SIDE, :MAX_SIDE]
+        m = _shrink(a[:k])
         data, scale = _signed(m)
         return {"kind": "maps", "count": c, "shown": k, "h": m.shape[1], "w": m.shape[2], "full_h": h, "full_w": w,
                 "scale": scale, "data": data}
@@ -195,12 +209,21 @@ def _attention_viz(w: torch.Tensor) -> dict:
     return {"heads": h, "size": n, "size_total": t, "data": _b64(np.round(a * 255).astype(np.uint8))}
 
 
-def _prediction(out: torch.Tensor, data: datasets.Prepared, y: torch.Tensor, real: int | None = None) -> dict | None:
+def _prediction(out: torch.Tensor, data: datasets.Prepared, y: torch.Tensor, real: int | None = None,
+                own: tuple[list[str], str] | None = None, read: list[str] | None = None) -> dict | None:
     info, spec = data.info, data.spec
     task = info["task"]
     o = out.detach().float().cpu()
     if task == "classification":
         names = info.get("class_names") or []
+        if own and o.ndim == 1 and o.numel() == len(own[0]) and o.numel() != len(names):
+            # a downloaded model still answering with its own labels (e.g. ImageNet's 1,000 kinds of things)
+            p = torch.softmax(o, -1)
+            top = p.topk(min(5, p.numel()))
+            idx = int(y)
+            return {"kind": "own", "model": own[1], "count": len(own[0]),
+                    "top": [{"label": own[0][int(i)], "p": _r(v)} for v, i in zip(top.values, top.indices)],
+                    "answer": names[idx] if 0 <= idx < len(names) else None, "classes": len(names)}
         if o.ndim != 1 or o.numel() != len(names):
             return {"kind": "mismatch", "expected": len(names), "got": list(o.shape)}
         p = torch.softmax(o, -1)
@@ -227,10 +250,15 @@ def _prediction(out: torch.Tensor, data: datasets.Prepared, y: torch.Tensor, rea
         known = n - 1 if real else n
         y = y[:known]
         top = p[-1].topk(min(5, len(vocab)))
-        return {"kind": "next", "guesses": decode(guess.tolist(), spec),
-                "top": [{"char": vocab[int(i)], "p": _r(v)} for v, i in zip(top.values, top.indices)],
-                "target": decode(y.tolist(), spec), "chance": _r(1 / len(vocab)),
-                "accuracy": _r((guess[:known] == y).float().mean()) if known else None}
+        res = {"kind": "next", "guesses": decode(guess.tolist(), spec),
+               "top": [{"char": vocab[int(i)], "p": _r(v)} for v, i in zip(top.values, top.indices)],
+               "target": decode(y.tolist(), spec), "chance": _r(1 / len(vocab)),
+               "accuracy": _r((guess[:known] == y).float().mean()) if known else None}
+        if spec.get("tokenizer"):  # word pieces: line them up piece by piece, not character by character
+            res["guess_tokens"] = [vocab[i] for i in guess.tolist()]
+            res["target_tokens"] = [vocab[i] for i in y.tolist()]
+            res["read_tokens"] = (read or [])[:n]
+        return res
     return None
 
 
@@ -257,10 +285,16 @@ def _filter_pictures(w: np.ndarray) -> dict:
 
 def _embedding_map(w: np.ndarray, spec: dict) -> dict | None:
     """Embedding table [vocab, dim] -> each token as a point in 2-D (the two directions in which
-    the vectors differ most), so tokens the model treats alike land close together."""
+    the vectors differ most), so tokens the model treats alike land close together. A big
+    vocabulary (word pieces) shows only the tokens the data uses most."""
     vocab = spec.get("vocab") or []
     if len(vocab) != w.shape[0] or w.shape[1] < 2:
         return None
+    if len(vocab) > 512:
+        common = [i for i in spec.get("common") or [] if i < len(vocab)]
+        if not common:
+            return None
+        w, vocab = w[common], [vocab[i] for i in common]
     x = w - w.mean(0)
     _, sv, vt = np.linalg.svd(x, full_matrices=False)
     pts = x @ vt[:2].T
@@ -288,7 +322,7 @@ def _learned(s, by_name: dict, data: datasets.Prepared) -> dict | None:
         if mod.in_features == c * h * w:  # each unit has one weight per pixel: draw them as a picture
             wt = mod.weight.detach().float().cpu().numpy().reshape(mod.out_features, c, h, w)
             return _filter_pictures(wt)
-    if s.type == "Embedding" and isinstance(mod, nn.Embedding) and spec.get("kind") == "text":
+    if s.type == "Embedding" and isinstance(mod, nn.Embedding) and spec.get("kind") in ("text", "sentences"):
         return _embedding_map(mod.weight.detach().float().cpu().numpy(), spec)
     return None
 
@@ -305,7 +339,8 @@ def _run_from(steps: list, env: dict[str, torch.Tensor], out_name: str) -> torch
     return env.get(out_name)
 
 
-def _why(steps: list, out_name: str | None, x: torch.Tensor, data: datasets.Prepared, real: int | None) -> dict | None:
+def _why(steps: list, out_name: str | None, x: torch.Tensor, data: datasets.Prepared, real: int | None,
+         own: tuple[list[str], str] | None = None, raw_hw: tuple[int, int] | None = None) -> dict | None:
     """Integrated gradients: walk from a plain input (all zeros after preprocessing: the average
     image, the average table row) to the real one and add up how much each part of the input
     pushed the model toward its answer. Positive = pushed toward the guess, negative = against."""
@@ -340,7 +375,10 @@ def _why(steps: list, out_name: str | None, x: torch.Tensor, data: datasets.Prep
             lp = torch.log_softmax(out, -1)
             guess = int(lp[-1].argmax())
             score = lp[:, guess]
-            target = (info.get("class_names") or [str(guess)])[guess] if guess < len(info.get("class_names") or []) else str(guess)
+            names = info.get("class_names") or []
+            if own and out.shape[-1] == len(own[0]) != len(names):  # still the downloaded model's own answers
+                names = own[0]
+            target = names[guess] if guess < len(names) else str(guess)
         elif task == "next_token":
             if out.ndim != 3:
                 return None
@@ -356,13 +394,18 @@ def _why(steps: list, out_name: str | None, x: torch.Tensor, data: datasets.Prep
     attr = (grad.mean(0) * start[0]).detach().float().cpu().numpy()  # [*input shape]
 
     res: dict = {"target": target, "task": task}
-    if x.dtype == torch.long:  # [T, dim] -> one number per character
+    if x.dtype == torch.long:  # [T, dim] -> one number per token (a character, or a word piece)
         v = attr.sum(-1)
         if real:
             v = v[:real]
-        return {**res, "kind": "tokens", "values": [_r(t) for t in v / (np.abs(v).max() + 1e-12)]}
+        out = {**res, "kind": "tokens", "values": [_r(t) for t in v / (np.abs(v).max() + 1e-12)]}
+        if spec.get("tokenizer") or kind == "sentences":
+            out["tokens"] = [spec["vocab"][i] for i in x[0, : len(v)].tolist()]
+        return out
     if kind == "image" and attr.ndim == 3:
         m = attr.sum(0)
+        if raw_hw and tuple(m.shape) != tuple(raw_hw):  # scaled-up picture: add the pushes back up per original pixel
+            m = _pool_to(m, raw_hw)
         q, scale = _signed(m)
         return {**res, "kind": "pixels", "h": m.shape[0], "w": m.shape[1], "scale": scale, "data": q}
     if kind == "tabular":
@@ -382,6 +425,11 @@ def _why(steps: list, out_name: str | None, x: torch.Tensor, data: datasets.Prep
     if v.size == 2:
         return {**res, "kind": "fields", "names": ["x", "y"], "values": [_r(t) for t in v / (np.abs(v).max() + 1e-12)]}
     return {**res, "kind": "series", "values": [_r(t) for t in v[:512] / (np.abs(v).max() + 1e-12)]}
+
+
+def _pool_to(m: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
+    t = torch.from_numpy(np.ascontiguousarray(m))[None, None].float()
+    return torch.nn.functional.adaptive_avg_pool2d(t, hw)[0, 0].numpy()
 
 
 # ---------------------------------------------------------------- 2-D data: the whole plane at once
@@ -450,7 +498,7 @@ def _plane(data: datasets.Prepared, steps: list, out_name: str | None, device: t
 
 # ---------------------------------------------------------------- main entry
 def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | None = None,
-        allow_download: bool = False, compiled: tuple[bool, list] | None = None) -> dict:
+        allow_download: bool = False, compiled: tuple[bool, list] | None = None, why: bool = True) -> dict:
     """`compiled` = (ok, steps) of a model that already exists (e.g. one that is learning);
     without it the model is built fresh with random weights from `seed`."""
     if not dataset or not dataset.get("id"):
@@ -462,25 +510,32 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
     x_raw, y = data.x_val[index], data.y_val[index]
 
     real = None
-    if text is not None and spec["kind"] == "text":  # the builder typed their own text
+    kind = spec["kind"]
+    if text is not None and kind == "text":  # the builder typed their own text
         ctx = int(spec["context"])
         ids = encode(text, spec)[-ctx:] or [0]
-        pad = spec["vocab"].index(" ") if " " in spec["vocab"] else 0
+        pad = 0 if spec.get("tokenizer") else spec["vocab"].index(" ") if " " in spec["vocab"] else 0
         x_raw = torch.tensor(ids + [pad] * (ctx - len(ids)), dtype=torch.long)
         y = torch.tensor(ids[1:] + [pad] * (ctx - len(ids) + 1), dtype=torch.long)
         real = len(ids)
+    elif text is not None and kind == "sentences":  # a sentence of their own: no known answer
+        ids = pad_ids(encode(text, spec), spec)
+        x_raw, y = torch.tensor(ids, dtype=torch.long), torch.tensor(-1)
+        real = max(1, sum(1 for i in ids if i != spec["pad"]))
+    elif kind == "sentences":  # padding sits at the end and isn't worth looking at
+        real = max(1, int((x_raw != spec["pad"]).sum()))
 
-    tokens = [spec["vocab"][i] for i in x_raw.tolist()] if spec["kind"] == "text" else None
+    tokens = [spec["vocab"][i] for i in x_raw.tolist()] if kind in ("text", "sentences") else None
     if tokens and real:
         tokens = tokens[:real]  # typed text: the padding after it is not worth looking at
-    seq_len = int(spec["context"]) if spec["kind"] == "text" else None
+    seq_len = int(spec["context"]) if kind in ("text", "sentences") else None
 
     if compiled is None:
         with torch.random.fork_rng(devices=[]):
             _, an, steps = compile_graph(graph, tuple(info["input_shape"]), info["input_dtype"], device="cpu", seed=seed)
         ok = an.ok
     else:
-        ok, steps = compiled
+        ok, steps = compiled[0], compiled[1]
     device = next((p.device for s in steps if s.module is not None for p in s.module.parameters()), torch.device("cpu"))
     x = data.prep(x_raw.unsqueeze(0).to(device))
 
@@ -533,11 +588,13 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
             out_name = next((k for k, v in by_name.items() if v == src), None)
             final = env.get(out_name) if out_name else (x if src == (in_node or {}).get("id") else None)
             if final is not None:
+                own = hub.own_labels(graph, int(final.shape[-1])) if final.ndim == 2 else None
                 nodes[out_node["id"]] = {"shape": feed["shape"], "stats": feed["stats"],
-                                         "prediction": _prediction(final[0], data, y, real)}
-                if ok and out_name:
+                                         "prediction": _prediction(final[0], data, y, real, own, tokens)}
+                if ok and out_name and why:
                     try:
-                        nodes[out_node["id"]]["why"] = _why(steps, out_name, x, data, real)
+                        raw_hw = tuple(x_raw.shape[-2:]) if kind == "image" else None
+                        nodes[out_node["id"]]["why"] = _why(steps, out_name, x, data, real, own, raw_hw)
                     except Exception:  # an explanation is a bonus; never break the preview over it
                         pass
 
@@ -557,5 +614,21 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
                 nodes[nid]["plane"] = m
 
     return {"dataset": info["name"], "task": info["task"], "index": index, "count": count, "seed": seed,
-            "example": _describe_example(data, x_raw[:real] if real else x_raw, y[:max(0, real - 1)] if real else y),
-            "nodes": nodes, "ok": ok, "typed": real is not None, "prompt": spec.get("prompt"), "plane": plane}
+            "example": _describe_example(data, x_raw[:real] if real else x_raw,
+                                         y[:max(0, real - 1)] if real and kind == "text" else y),
+            "nodes": nodes, "ok": ok, "typed": text is not None and kind in ("text", "sentences"), "why_paused": not why,
+            "prompt": spec.get("prompt"), "plane": plane, "pretrained": _pretrained_summary(graph, steps),
+            "tokens": "word pieces" if spec.get("tokenizer") else "characters" if kind in ("text", "sentences") else None}
+
+
+def _pretrained_summary(graph: dict, steps: list) -> dict | None:
+    """Which downloaded model the bricks' numbers come from, and how many bricks still carry them."""
+    if not any(n.get("pretrained") for n in graph.get("nodes", [])):
+        return None
+    rep = hub.apply(steps, graph, load=False)
+    if not rep:
+        return None
+    names = sorted({r["from"] for r in rep.values()})
+    kept = sum(1 for r in rep.values() if r["state"] == "kept")
+    return {"models": names, "kept": kept, "fresh": len(rep) - kept,
+            "bricks": sum(1 for n in graph.get("nodes", []) if n.get("type") not in ("Input", "Output"))}

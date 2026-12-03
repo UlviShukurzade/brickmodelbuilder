@@ -101,7 +101,14 @@ function ParamField({ node, spec, locked }: { node: BrickNode; spec: ParamSpec; 
   )
 }
 
-function WhySection({ why, learned }: { why: WhyViz; learned: boolean }) {
+function WhySection({ why, learned, paused }: { why: WhyViz | null | undefined; learned: boolean; paused?: boolean }) {
+  if (!why)
+    return paused ? (
+      <div className="flow-step why">
+        <div className="flow-label">Why this guess?</div>
+        <div className="viz-caption">This model is big, so it explains its guess only while learning is paused. Pause to see it.</div>
+      </div>
+    ) : null
   const example = useStore((s) => s.preview?.example)
   const what =
     why.task === 'regression'
@@ -109,7 +116,8 @@ function WhySection({ why, learned }: { why: WhyViz; learned: boolean }) {
       : why.task === 'next_token'
         ? `writing "${why.target === '\n' ? '↵' : why.target}" next`
         : `"${why.target}"`
-  const parts = why.kind === 'pixels' ? 'pixels' : why.kind === 'tokens' ? 'characters' : why.kind === 'fields' ? 'inputs' : 'time steps'
+  const parts =
+    why.kind === 'pixels' ? 'pixels' : why.kind === 'tokens' ? (why.tokens ? 'word pieces' : 'characters') : why.kind === 'fields' ? 'inputs' : 'time steps'
   return (
     <div className="flow-step why">
       <div className="flow-label">
@@ -140,6 +148,7 @@ function LearnedSection({ learned, brick, isLearned, dim }: { learned: LearnedVi
       </div>
     )
   const later = isLearned ? '' : ' Weights are random, so there is no pattern yet: press ▶ Learn and watch them change.'
+  const pieces = learned.kind === 'embedding' && learned.tokens.some((t) => t.length > 1)
   return (
     <div className="flow">
       <div className="section-title">What it has learned</div>
@@ -165,14 +174,17 @@ function LearnedSection({ learned, brick, isLearned, dim }: { learned: LearnedVi
       ) : (
         <div className="flow-step">
           <div className="flow-label">
-            How it sees each character <span>{dim ? `${dim} numbers each, squeezed to 2-D` : 'squeezed to 2-D'}</span>
+            {pieces ? `How it sees the ${learned.tokens.length} most used word pieces` : 'How it sees each character'}{' '}
+            <span>{dim ? `${dim} numbers each, squeezed to 2-D` : 'squeezed to 2-D'}</span>
           </div>
           <EmbeddingMap viz={learned} />
           <div className="viz-caption">
-            Characters the model treats alike end up close together.{' '}
+            {pieces ? 'Word pieces' : 'Characters'} the model treats alike end up close together.{' '}
             {isLearned
-              ? 'Look for groups: vowels together, digits together, punctuation together.'
-              : 'At random weights they are scattered; as it learns, similar characters drift together.'}{' '}
+              ? pieces
+                ? 'Look for groups: punctuation together, little words like "the" and "a" together, names together.'
+                : 'Look for groups: vowels together, digits together, punctuation together.'
+              : `At random weights they are scattered; as it learns, similar ${pieces ? 'pieces' : 'characters'} drift together.`}{' '}
             This flat view keeps {Math.round(learned.share * 100)}% of the differences.
           </div>
         </div>
@@ -188,6 +200,7 @@ function NodeInspector({ node }: { node: BrickNode }) {
   const analysis = useStore((s) => s.analysis)
   const datasetInfo = useStore((s) => s.datasetInfo)
   const deleteNodes = useStore((s) => s.deleteNodes)
+  const startFresh = useStore((s) => s.startFresh)
   const preview = useStore((s) => (s.previewOn ? s.preview : null))
   if (!spec) return null
   const brick = node.data.brick
@@ -198,10 +211,12 @@ function NodeInspector({ node }: { node: BrickNode }) {
   const change = report?.error ? null : plainChange(brick, node.data.params, inShapes, report?.shape, datasetInfo)
   const flow = report?.error ? undefined : preview?.nodes[node.id]
   const inFlow = sources.length === 1 ? preview?.nodes[sources[0]] : undefined
-  const tokens = preview?.example.kind === 'text' ? Array.from(preview.example.text ?? '') : null
+  const inputViz = Object.values(preview?.nodes ?? {}).find((n) => n.viz?.kind === 'tokens')?.viz
+  const tokens = inputViz?.kind === 'tokens' ? inputViz.tokens : preview?.example.kind === 'text' ? Array.from(preview.example.text ?? '') : null
   const plane = flow ? preview?.plane : null
   const marker = preview?.example.kind === 'point' ? preview.example.values : null
-  const learned = (preview?.live?.step ?? 0) > 0
+  const pre = node.data.pretrained ? report?.pretrained : null
+  const learned = (preview?.live?.step ?? 0) > 0 || pre?.state === 'kept' || (brick === 'Output' && !!preview?.pretrained?.kept)
   const nodesAll = useStore.getState().nodes
   const typeOf = (id: string) => nodesAll.find((n) => n.id === id)?.data.brick
   const place = sources.some((id) => typeOf(id) === 'Input')
@@ -220,6 +235,26 @@ function NodeInspector({ node }: { node: BrickNode }) {
 
       {report?.error && <div className="callout error">{report.error}</div>}
       {report?.warning && <div className="callout warn">{report.warning}</div>}
+      {pre && (
+        <div className={`callout ${pre.state === 'kept' ? 'info' : 'warn'}`}>
+          {pre.state === 'kept' ? (
+            <span>
+              This brick starts from what <b>{pre.from}</b> learned: {report?.params ? `${report.params.toLocaleString()} numbers ` : ''}
+              downloaded with the model. Training here keeps nudging them.
+            </span>
+          ) : (
+            <span>
+              Its size no longer fits what <b>{pre.from}</b> learned, so this brick starts fresh from random numbers. Undo the change to
+              get the downloaded numbers back.
+            </span>
+          )}
+          {pre.state === 'kept' && (
+            <button className="btn small ghost" onClick={() => startFresh(node.id)} title="Forget the downloaded numbers: this brick starts from random ones">
+              Start this brick fresh
+            </button>
+          )}
+        </div>
+      )}
       {locked && <div className="callout info">Shape comes from the dataset ({datasetInfo?.name}). Change it on the Train tab.</div>}
 
       {ex && (
@@ -307,7 +342,7 @@ function NodeInspector({ node }: { node: BrickNode }) {
             flow.prediction ? (
               <>
                 <PredictionView pred={flow.prediction} example={preview?.example} />
-                {flow.why && <WhySection why={flow.why} learned={learned} />}
+                <WhySection why={flow.why} learned={learned} paused={preview?.why_paused} />
               </>
             ) : null
           ) : (
@@ -381,10 +416,11 @@ function MistakeThumbView({ thumb }: { thumb: MistakeThumb }) {
 function MistakesSection() {
   const live = useStore((s) => (s.previewOn ? s.preview?.live : undefined))
   const index = useStore((s) => (s.previewOpts.text === null ? s.preview?.index : undefined))
+  const downloaded = useStore((s) => !!s.preview?.pretrained?.kept)
   const m = live?.mistakes
   if (!live || !m) return null
   const { setPreviewOpts } = useStore.getState()
-  const random = live.step === 0
+  const random = live.step === 0 && !downloaded
   return (
     <>
       <div className="section-title">Where it's wrong</div>
@@ -439,6 +475,10 @@ function ModelSummary() {
   const mismatch = expected && actual && JSON.stringify(expected) !== JSON.stringify(actual)
   const fixable = mismatch ? outputLinear(nodes, edges) : null
   const errors = analysis ? Object.values(analysis.nodes).filter((n) => n.error).length : 0
+  const pre = analysis ? Object.values(analysis.nodes).flatMap((n) => (n.pretrained ? [n.pretrained] : [])) : []
+  const preFrom = [...new Set(pre.map((p) => p.from))].join(' and ')
+  const preKept = pre.filter((p) => p.state === 'kept').length
+  const tune = analysis?.fine_tune
 
   const showCode = async () => {
     try {
@@ -471,6 +511,21 @@ function ModelSummary() {
         </div>
       </div>
 
+      {pre.length > 0 && (
+        <div className="callout info">
+          <span>
+            Started from <b>{preFrom}</b>, downloaded from Hugging Face. {preKept} brick{preKept === 1 ? '' : 's'} carry what it learned
+            {pre.length - preKept === 1
+              ? '; 1 starts fresh because its size changed'
+              : pre.length > preKept
+                ? `; ${pre.length - preKept} start fresh because their size changed`
+                : ''}
+            . Click a brick marked{' '}
+            <span className="brick-pre kept">trained</span> to see what it does.
+          </span>
+        </div>
+      )}
+
       <div className="kv-grid">
         <div>
           <span>Parameters</span>
@@ -501,7 +556,16 @@ function ModelSummary() {
           </div>
           {mismatch && (
             <div className="callout warn">
-              Output is {fmtShape(actual)} but the dataset needs {fmtShape(expected)}.
+              {tune ? (
+                <span>
+                  {tune.model} still answers with its own {tune.labels.toLocaleString()} labels. To teach it this dataset's {tune.classes} classes,
+                  give it a fresh last brick with {tune.classes} units. Everything before it keeps what it learned: that is fine-tuning.
+                </span>
+              ) : (
+                <>
+                  Output is {fmtShape(actual)} but the dataset needs {fmtShape(expected)}.
+                </>
+              )}
               {fixable && (
                 <button
                   className="btn small"

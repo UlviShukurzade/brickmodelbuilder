@@ -139,3 +139,66 @@ def default_prompt(text: str) -> str:
     head = text.lstrip()[:40]
     cut = head.rfind(" ", 0, 24)
     return head[:cut] if cut > 4 else head[:16]
+
+
+# ---------------------------------------------------------------- Short reviews (generated, labeled)
+_THINGS = [("film", "watched"), ("movie", "watched"), ("show", "watched"), ("book", "read"), ("novel", "read"),
+           ("restaurant", "tried"), ("pizza", "ate"), ("hotel", "stayed at"), ("phone", "bought"), ("laptop", "bought"),
+           ("game", "played"), ("album", "listened to"), ("concert", "went to"), ("cafe", "visited"), ("app", "used")]
+_GOOD = ["great", "wonderful", "excellent", "lovely", "amazing", "brilliant", "fantastic", "delightful", "superb",
+         "charming", "fun", "beautiful", "clever", "solid", "enjoyable"]
+_BAD = ["terrible", "awful", "boring", "dull", "disappointing", "bad", "poor", "horrible", "awkward", "messy",
+        "forgettable", "annoying", "slow", "weak", "painful"]
+_SO = ["", "", "really ", "very ", "so ", "truly ", "pretty ", "quite "]
+_PARTS = {"film": ["acting", "story", "ending", "music"], "movie": ["acting", "plot", "jokes", "ending"],
+          "show": ["characters", "writing", "episodes"], "book": ["writing", "characters", "ending"],
+          "novel": ["story", "prose", "ending"], "restaurant": ["food", "service", "staff"], "pizza": ["crust", "cheese"],
+          "hotel": ["room", "staff", "breakfast"], "phone": ["battery", "screen", "camera"],
+          "laptop": ["keyboard", "screen", "battery"], "game": ["controls", "levels", "story"],
+          "album": ["songs", "lyrics", "sound"], "concert": ["sound", "crowd", "band"], "cafe": ["coffee", "cakes", "staff"],
+          "app": ["design", "updates", "features"]}
+
+
+def _a(word: str) -> str:
+    return "an" if word[0] in "aeiou" else "a"
+
+
+def _review(r: random.Random, good: bool) -> str:
+    thing, verb = r.choice(_THINGS)
+    part = r.choice(_PARTS[thing])
+    pos, neg = r.choice(_GOOD), r.choice(_BAD)
+    word, other = (pos, neg) if good else (neg, pos)
+    so = r.choice(_SO)
+    kind = r.randrange(9)
+    if kind == 0:
+        s = f"The {thing} was {so}{word}."
+    elif kind == 1:
+        s = f"What {_a(word)} {word} {thing}{'!' if r.random() < 0.5 else '.'}"
+    elif kind == 2:  # a negated opposite: "not bad" is mild praise
+        s = f"The {part} {'was' if part[-1] != 's' else 'were'} not {other} at all."
+    elif kind == 3:  # contrast: the part after "but" decides
+        s = f"The {part} {'was' if part[-1] != 's' else 'were'} {other}, but overall the {thing} was {so}{word}."
+    elif kind == 4:
+        s = (f"I {verb} this {thing} last week and {r.choice(['loved', 'enjoyed', 'adored'])} it."
+             if good else f"I {verb} this {thing} last week and {r.choice(['hated', 'regretted', 'disliked'])} it.")
+    elif kind == 5:
+        s = (f"I would {r.choice(['happily', 'definitely', ''])} recommend this {thing} to a friend.".replace("  ", " ")
+             if good else f"I would never recommend this {thing} to anyone.")
+    elif kind == 6:
+        s = f"{word.capitalize()} {part}, and {_a(word)} {word} {thing} overall."
+    elif kind == 7:
+        s = (f"I expected it to be {other}, but the {thing} turned out {so}{word}." if r.random() < 0.6
+             else f"Everyone said it was {other}. They were wrong: it was {word}.")
+    else:
+        stars = r.choice([4, 5]) if good else r.choice([1, 2])
+        s = f"{stars} out of 5. The {part} {'was' if part[-1] != 's' else 'were'} {word}."
+    return s[0].upper() + s[1:]
+
+
+def make_reviews(n: int = 4000, seed: int = 11) -> list[tuple[str, int]]:
+    """Short made-up reviews, half happy (1) and half unhappy (0). Some say "not bad" or turn
+    around after "but", so a model has to read more than single words to get them all right."""
+    r = random.Random(seed)
+    out = [(_review(r, i % 2 == 1), i % 2) for i in range(n)]
+    r.shuffle(out)
+    return out

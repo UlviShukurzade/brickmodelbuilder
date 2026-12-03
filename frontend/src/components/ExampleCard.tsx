@@ -29,7 +29,7 @@ export function usePreview() {
   const sig = useMemo(
     () =>
       JSON.stringify([
-        nodes.map((n) => [n.id, n.data.brick, n.data.params, Math.round(n.position.x / 40)]),
+        nodes.map((n) => [n.id, n.data.brick, n.data.params, n.data.pretrained ?? null, Math.round(n.position.x / 40)]),
         edges.map((e) => [e.source, e.target]),
         dataset,
         opts,
@@ -42,7 +42,13 @@ export function usePreview() {
   )
   // a different model learns at a different speed: measure Max again
   const modelSig = useMemo(
-    () => JSON.stringify([nodes.map((n) => [n.id, n.data.brick, n.data.params]), edges.map((e) => [e.source, e.target]), dataset, raceAt]),
+    () =>
+      JSON.stringify([
+        nodes.map((n) => [n.id, n.data.brick, n.data.params, n.data.pretrained ?? null]),
+        edges.map((e) => [e.source, e.target]),
+        dataset,
+        raceAt,
+      ]),
     [nodes, edges, dataset, raceAt],
   )
   useEffect(() => useStore.setState({ maxTimes: null }), [modelSig])
@@ -156,8 +162,12 @@ function guessText(p: PreviewPrediction | null | undefined): string | null {
   }
   if (p.kind === 'next') return `"${p.top[0]?.char ?? ''}" next`
   if (p.kind === 'value') return p.predicted[0]?.toFixed(2) ?? null
+  if (p.kind === 'own') return `${p.top[0]?.label} (${Math.round((p.top[0]?.p ?? 0) * 100)}%)`
   return null
 }
+
+/** "ResNet-18" or "ResNet-18 and GPT-2 small": where the bricks' starting numbers come from. */
+const fromModels = (p: Preview['pretrained']) => (p ? p.models.join(' and ') : '')
 
 /** Race: the pinned model A against yours (B), same start, same batches. */
 function RacePanel({ live, preview }: { live: LiveInfo; preview: Preview }) {
@@ -251,12 +261,22 @@ function LearnPanel({ live, plane, preview }: { live: LiveInfo; plane: boolean; 
   const showMistakes = () => useStore.setState({ nodes: useStore.getState().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) })
   const last = live.history[live.history.length - 1]
   const started = live.step > 0
+  const pre = preview.pretrained?.kept ? preview.pretrained : null
 
   if (!live.can_learn)
     return (
       <div className="learn">
         <div className="learn-note">
-          Weights are <b>random</b>. It can't learn yet: {live.reason ?? 'fix the bricks marked in red first.'}
+          {pre ? (
+            <>
+              It starts from what <b>{fromModels(pre)}</b> learned.
+            </>
+          ) : (
+            <>
+              Weights are <b>random</b>.
+            </>
+          )}{' '}
+          It can't learn {pre ? 'this data ' : ''}yet: {live.reason ?? 'fix the bricks marked in red first.'}
         </div>
         {started && (
           <button className="btn small ghost" onClick={reroll}>
@@ -321,6 +341,21 @@ function LearnPanel({ live, plane, preview }: { live: LiveInfo; plane: boolean; 
             </div>
           )}
         </>
+      ) : learning ? (
+        <div className="learn-note">
+          Getting ready to learn… The first steps of a big model can take a few seconds while the computer warms up its graphics chip.
+        </div>
+      ) : pre ? (
+        <div className="learn-note">
+          {pre.kept} of {pre.bricks} bricks start from what <b>{fromModels(pre)}</b> learned
+          {pre.fresh ? `; ${pre.fresh} ${pre.fresh === 1 ? 'starts' : 'start'} fresh` : ''}. Press play to keep training it on this data (fine-tuning) and watch every brick
+          change.{' '}
+          {pre.fresh > 0 && (
+            <button className="linkish" onClick={reroll} title="New random numbers for the bricks that start fresh">
+              Re-roll the fresh bricks
+            </button>
+          )}
+        </div>
       ) : (
         <div className="learn-note">
           Weights are <b>random</b>: the model knows nothing yet. Press play to train it right here and watch every brick change.{' '}
@@ -363,15 +398,38 @@ function TypedText({ text, context }: { text: string; context?: number }) {
   )
 }
 
-function ExampleBody({ ex, task, typed, context, prompt }: {
+function ExampleBody({ ex, task, typed, context, prompt, unit }: {
   ex: PreviewExample
   task: Task
   typed: boolean
   context?: number
   prompt?: string | null
+  unit: string
 }) {
   const setOpts = useStore((s) => s.setPreviewOpts)
   const typedText = useStore((s) => s.previewOpts.text)
+  const one = unit === 'word pieces' ? 'word piece' : 'character'
+  if (ex.kind === 'sentence') {
+    return (
+      <div className="ec-body col">
+        {typed ? <TypedText text={typedText ?? ''} context={400} /> : <pre className="ec-text">{ex.text}</pre>}
+        {!typed && ex.label && (
+          <div className="ec-answer">
+            <span>Right answer</span>
+            <b>{ex.label}</b>
+          </div>
+        )}
+        <span className="ec-note">
+          {typed
+            ? `The model reads your sentence (up to ${context ?? '…'} ${unit}) and sorts it.`
+            : `The model reads the sentence, split into ${unit}, and sorts it.`}
+        </span>
+        <button className="btn small ghost ec-type" onClick={() => setOpts({ text: typed ? null : prompt ?? '' })}>
+          {typed ? 'Use a dataset example' : 'Type your own sentence'}
+        </button>
+      </div>
+    )
+  }
   if (ex.kind === 'text') {
     return (
       <div className="ec-body col">
@@ -382,8 +440,8 @@ function ExampleBody({ ex, task, typed, context, prompt }: {
         )}
         <span className="ec-note">
           {typed
-            ? `The model reads your text (up to ${context ?? '…'} characters) and, after every character, guesses the next one.`
-            : `The model reads these ${context ?? ex.text?.length} characters and, after every character, guesses the next one.`}
+            ? `The model reads your text (up to ${context ?? '…'} ${unit}) and, after every ${one}, guesses the next one.`
+            : `The model reads these ${context ?? ex.text?.length} ${unit} and, after every ${one}, guesses the next one.`}
         </span>
         <button className="btn small ghost ec-type" onClick={() => setOpts({ text: typed ? null : prompt ?? '' })}>
           {typed ? 'Use a dataset example' : 'Type your own text'}
@@ -503,6 +561,7 @@ export default function ExampleCard() {
             typed={opts.text !== null}
             context={info.context}
             prompt={preview.prompt}
+            unit={preview.tokens ?? 'characters'}
           />
           {opts.text === null && (
             <div className="ec-nav">

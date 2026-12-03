@@ -27,7 +27,7 @@ class Predictor:
         self.run_id = run_id
         self.graph = read_json(d / "graph.json")
         self.spec = read_json(d / "spec.json")
-        self.model, _, _ = build_model(self.graph, tuple(self.spec["input_shape"]), self.spec["input_dtype"])
+        self.model, _, _ = build_model(self.graph, tuple(self.spec["input_shape"]), self.spec["input_dtype"], pretrained=False)
         self.model.load_state_dict(torch.load(d / "model.pt", map_location="cpu", weights_only=True))
         self.model.eval()
         self.lock = threading.Lock()
@@ -104,6 +104,8 @@ def input_example(spec: dict):
         return [1] * spec["input_shape"][0]
     if kind == "text":
         return {"prompt": spec.get("prompt", ""), "max_new_tokens": 200, "temperature": 0.8}
+    if kind == "sentences":
+        return spec.get("prompt") or "I loved it."
     shape = spec["shape"]
     if len(shape) == 1:
         return [0.0] * shape[0]
@@ -295,7 +297,10 @@ curl -X POST localhost:8080/predict/image -F file=@picture.png
         z.writestr("preprocess.json", json.dumps(p.spec, indent=1))
         z.writestr("preprocess.py", inspect.getsource(preprocess))
         z.writestr("serve.py", serve)
-        z.writestr("requirements.txt", REQUIREMENTS)
+        z.writestr("requirements.txt", REQUIREMENTS + ("tokenizers\n" if p.spec.get("tokenizer") else ""))
+        if p.spec.get("tokenizer"):  # a downloaded model reads word pieces with its own tokenizer
+            key = p.spec["tokenizer"]
+            z.write(Path(preprocess.TOKENIZER_HOME) / key / "tokenizer.json", f"{key}/tokenizer.json")
         z.writestr("Dockerfile", DOCKERFILE)
         z.writestr("README.md", readme)
         try:

@@ -16,9 +16,13 @@ from typing import Callable
 import numpy as np
 import torch
 
+from . import preprocess
 from . import text as T
 from .preprocess import image_to_array, normalize_images
 from .store import DATA_DIR
+
+# tokenizers of models downloaded from Hugging Face live with the models
+preprocess.TOKENIZER_HOME = DATA_DIR / "models"
 
 DATASET_DIR = DATA_DIR / "datasets"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -55,6 +59,11 @@ BUILTIN: dict[str, dict] = {
                         download=False, preview="text", prompt="def ",
                         description="Source code from Python's own standard library, read from this computer. "
                                     "The model learns to write Python-looking code."),
+    "reviews": dict(name="Short reviews", kind="sentences", task="classification", input_dtype="long",
+                    class_names=["negative", "positive"], size="4,000 sentences", download=False, preview="text",
+                    prompt="The film was not bad at all.",
+                    description="Made-up one-line reviews of films, food and gadgets, half happy and half unhappy. "
+                                "Some say \"not bad\" or change their mind after \"but\". For models that read sentences."),
 }
 
 DEFAULT_CONTEXT = 64
@@ -109,16 +118,21 @@ def describe(cfg: dict) -> dict:
     did = cfg.get("id")
     if _is_text(did):
         return _describe_text(cfg)
+    if did in BUILTIN and BUILTIN[did]["kind"] == "sentences":
+        return _describe_sentences(cfg)
     if did in BUILTIN:
         b = BUILTIN[did]
-        return {"id": did, "name": b["name"], "kind": b["kind"], "task": b["task"], "input_shape": b["input_shape"],
+        shape = b["input_shape"]
+        if b["kind"] == "image" and cfg.get("prepare"):  # sized and colored the way a downloaded model expects
+            shape = [3, int(cfg["prepare"]["size"]), int(cfg["prepare"]["size"])]
+        return {"id": did, "name": b["name"], "kind": b["kind"], "task": b["task"], "input_shape": shape,
                 "input_dtype": b["input_dtype"], "output_shape": b.get("output_shape") or [len(b["class_names"])],
                 "class_names": b.get("class_names")}
     if did and did.startswith("csv:"):
         return _describe_csv(cfg)
     if did and did.startswith("images:"):
         u = _upload_meta(did.split(":", 1)[1])
-        size = int(cfg.get("image_size") or 64)
+        size = int((cfg.get("prepare") or {}).get("size") or cfg.get("image_size") or 64)
         return {"id": did, "name": u["filename"], "kind": "image", "task": "classification", "input_shape": [3, size, size],
                 "input_dtype": "float", "output_shape": [len(u["classes"])], "class_names": u["classes"]}
     raise ValueError(f"Unknown dataset '{did}'.")
@@ -135,7 +149,9 @@ def load(cfg: dict, fraction: float = 1.0, val_split: float = 0.2, seed: int = 0
         x, y = _make_sine(rng)
         return _finish_vector(did, x, y, val_split, fraction, rng, "regression", standardize_x=False)
     if did in IMAGE_STATS:
-        return _load_torchvision(did, fraction, rng, log)
+        return _load_torchvision(did, fraction, rng, log, cfg.get("prepare"))
+    if did in BUILTIN and BUILTIN[did]["kind"] == "sentences":
+        return _load_sentences(cfg, val_split, fraction, rng, log)
     if did and did.startswith("csv:"):
         return _load_csv(cfg, val_split, fraction, rng)
     if did and did.startswith("images:"):
@@ -212,7 +228,7 @@ def _finish_vector(did, x, y, val_split, fraction, rng, task, standardize_x=True
     return Prepared(info, xt[tr], yt[tr], xt[va], yt[va], spec, lambda b: b)
 
 
-def _load_torchvision(did, fraction, rng, log) -> Prepared:
+def _load_torchvision(did, fraction, rng, log, prepare: dict | None = None) -> Prepared:
     import torchvision
 
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
@@ -235,9 +251,11 @@ def _load_torchvision(did, fraction, rng, log) -> Prepared:
     idx = _subsample(rng.permutation(len(xtr)), fraction)
     xtr, ytr = xtr[idx], ytr[idx]
     mean, std, bg = IMAGE_STATS[did]
-    info = describe({"id": did})
+    info = describe({"id": did, "prepare": prepare})
     spec = {"kind": "image", "task": "classification", "channels": xtr.shape[1], "size": list(xtr.shape[2:]),
             "mean": mean, "std": std, "background": bg, "class_names": info["class_names"]}
+    if prepare:  # a downloaded model: its own size and color statistics (the pictures are scaled up per batch)
+        spec.update(channels=3, size=[int(prepare["size"])] * 2, mean=list(prepare["mean"]), std=list(prepare["std"]))
     return Prepared(info, xtr, ytr, xva, yva, spec, lambda b: normalize_images(b, spec))
 
 
@@ -450,7 +468,8 @@ def _ingest_zip(uid: str, filename: str, data: bytes) -> dict:
 
 def _load_image_folder(cfg, val_split, fraction, rng, log) -> Prepared:
     u = _upload_meta(cfg["id"].split(":", 1)[1])
-    size = int(cfg.get("image_size") or 64)
+    prepare = cfg.get("prepare")
+    size = int((prepare or {}).get("size") or cfg.get("image_size") or 64)
     cache = UPLOAD_DIR / f"{u['id']}_{size}.npz"
     spec_base = {"kind": "image", "task": "classification", "channels": 3, "size": [size, size], "background": "white"}
     if cache.exists():
@@ -480,6 +499,8 @@ def _load_image_folder(cfg, val_split, fraction, rng, log) -> Prepared:
     mean = xf.mean(axis=(0, 2, 3)).tolist()
     std = (xf.std(axis=(0, 2, 3)) + 1e-6).tolist()
     info = describe(cfg)
+    if prepare:
+        mean, std = list(prepare["mean"]), list(prepare["std"])
     spec = {**spec_base, "mean": mean, "std": std, "class_names": u["classes"]}
     xt, yt = torch.from_numpy(x), torch.from_numpy(y)
     return Prepared(info, xt[tr], yt[tr], xt[va], yt[va], spec, lambda b: normalize_images(b, spec))
@@ -524,9 +545,51 @@ def _describe_text(cfg: dict) -> dict:
     text, vocab = _text(did)
     ctx = _context(cfg)
     name = BUILTIN[did]["name"] if did in BUILTIN else _upload_meta(did.split(":", 1)[1])["filename"]
+    size = token_vocab_size(cfg["tokenizer"]) if cfg.get("tokenizer") else len(vocab)
     return {"id": did, "name": name, "kind": "text", "task": "next_token", "input_shape": [ctx], "input_dtype": "long",
-            "output_shape": [ctx, len(vocab)], "class_names": None, "vocab_size": len(vocab), "context": ctx,
-            "characters": len(text)}
+            "output_shape": [ctx, size], "class_names": None, "vocab_size": size, "context": ctx,
+            "characters": len(text), "tokenizer": _tokenizer_name(cfg)}
+
+
+# ---------------------------------------------------------------- word pieces (tokenizers of downloaded models)
+_vocab_cache: dict[str, list[str]] = {}
+_ids_cache: dict[tuple, tuple[float, np.ndarray]] = {}
+COMMON_TOKENS = 300  # the embedding map shows this many of the most used tokens
+
+
+def _tokenizer(key: str):
+    tok = preprocess.get_tokenizer({"tokenizer": key})
+    if tok is None:
+        raise ValueError("That model's tokenizer is missing. Open the model again from Projects.")
+    return tok
+
+
+def token_vocab_size(key: str) -> int:
+    return _tokenizer(key).get_vocab_size()
+
+
+def token_vocab(key: str) -> list[str]:
+    """Every token as a person would read it: " the", "ing", "##ing", "[CLS]"…"""
+    if key not in _vocab_cache:
+        tok = _tokenizer(key)
+        wordpiece = type(tok.model).__name__ == "WordPiece"
+        _vocab_cache[key] = [(tok.id_to_token(i) or "") if wordpiece else tok.decode([i]) for i in range(tok.get_vocab_size())]
+    return _vocab_cache[key]
+
+
+def _tokenizer_name(cfg: dict) -> str | None:
+    key = cfg.get("tokenizer")
+    if not key:
+        return None
+    from . import hub
+
+    m = hub.meta(key)
+    return m["name"] if m else key
+
+
+def _common(ids: np.ndarray, size: int) -> list[int]:
+    counts = np.bincount(ids.reshape(-1), minlength=size)
+    return [int(i) for i in np.argsort(-counts)[:COMMON_TOKENS] if counts[i] > 0]
 
 
 def _load_text(cfg, val_split, fraction, rng, log) -> Prepared:
@@ -535,9 +598,21 @@ def _load_text(cfg, val_split, fraction, rng, log) -> Prepared:
     did = cfg["id"]
     text, vocab = _text(did)
     ctx = _context(cfg)
-    stoi = {c: i for i, c in enumerate(vocab)}
-    unknown = stoi.get(T.UNKNOWN, 0)
-    ids = np.fromiter((stoi.get(c, unknown) for c in text), dtype=np.int64, count=len(text))
+    key = cfg.get("tokenizer")
+    if key:  # a downloaded model reads word pieces with its own tokenizer
+        path = _text_path(did)
+        hit = _ids_cache.get((str(path), key))
+        if hit and hit[0] == path.stat().st_mtime:
+            ids = hit[1]
+        else:
+            log("Splitting the text into word pieces…")
+            ids = np.asarray(_tokenizer(key).encode(text).ids, dtype=np.int64)
+            _ids_cache[(str(path), key)] = (path.stat().st_mtime, ids)
+        vocab = token_vocab(key)
+    else:
+        stoi = {c: i for i, c in enumerate(vocab)}
+        unknown = stoi.get(T.UNKNOWN, 0)
+        ids = np.fromiter((stoi.get(c, unknown) for c in text), dtype=np.int64, count=len(text))
     n_val = max(ctx + 1, int(len(ids) * val_split))
     if len(ids) - n_val < (ctx + 1) * 8:
         raise ValueError(f"The text is too short for a context of {ctx} characters. Use a longer text or a shorter context.")
@@ -548,16 +623,61 @@ def _load_text(cfg, val_split, fraction, rng, log) -> Prepared:
     win_tr = win_tr[np.sort(pick)]
     info = _describe_text(cfg)
     prompt = BUILTIN[did]["prompt"] if did in BUILTIN else T.default_prompt(text)
-    spec = {"kind": "text", "task": "next_token", "vocab": vocab, "context": ctx, "unknown": stoi.get(T.UNKNOWN),
-            "prompt": prompt, "class_names": None}
+    spec = {"kind": "text", "task": "next_token", "vocab": vocab, "context": ctx,
+            "unknown": None if key else stoi.get(T.UNKNOWN), "prompt": prompt, "class_names": None}
+    if key:
+        spec.update(tokenizer=key, common=_common(ids, len(vocab)))
 
     def xy(w):
         return torch.from_numpy(w[:, :-1].copy()), torch.from_numpy(w[:, 1:].copy())
 
     xtr, ytr = xy(win_tr)
     xva, yva = xy(win_va)
-    log(f"{len(text):,} characters, {len(vocab)} different ones · windows of {ctx} characters")
+    if key:
+        log(f"{len(text):,} characters = {len(ids):,} word pieces ({_tokenizer_name(cfg)} knows {len(vocab):,}) · "
+            f"windows of {ctx} word pieces")
+    else:
+        log(f"{len(text):,} characters, {len(vocab)} different ones · windows of {ctx} characters")
     return Prepared(info, xtr, ytr, xva, yva, spec, lambda b: b)
+
+
+# ---------------------------------------------------------------- sentences (sorting text into classes)
+def _sentence_chars(texts) -> list[str]:
+    return ["<pad>"] + sorted(set("".join(texts)))
+
+
+def _describe_sentences(cfg: dict) -> dict:
+    did = cfg["id"]
+    b = BUILTIN[did]
+    ctx = _context(cfg)
+    size = token_vocab_size(cfg["tokenizer"]) if cfg.get("tokenizer") else len(_sentence_chars(t for t, _ in T.make_reviews()))
+    return {"id": did, "name": b["name"], "kind": "sentences", "task": "classification", "input_shape": [ctx],
+            "input_dtype": "long", "output_shape": [len(b["class_names"])], "class_names": b["class_names"],
+            "vocab_size": size, "context": ctx, "tokenizer": _tokenizer_name(cfg)}
+
+
+def _load_sentences(cfg, val_split, fraction, rng, log) -> Prepared:
+    """Each sentence becomes a fixed-length row of token ids (padded at the end), with its class."""
+    did, b = cfg["id"], BUILTIN[cfg["id"]]
+    pairs = T.make_reviews()
+    texts = [t for t, _ in pairs]
+    ctx = _context(cfg)
+    key = cfg.get("tokenizer")
+    spec = {"kind": "sentences", "task": "classification", "context": ctx, "class_names": b["class_names"],
+            "prompt": b["prompt"], "unknown": None}
+    if key:
+        tok = _tokenizer(key)
+        pad = tok.token_to_id("[PAD]")
+        spec.update(tokenizer=key, special=True, vocab=token_vocab(key), pad=pad if pad is not None else 0)
+    else:  # one token per character, 0 = padding
+        spec.update(tokenizer=None, special=False, vocab=_sentence_chars(texts), pad=0)
+    x = torch.tensor([preprocess.pad_ids(preprocess.encode(t, spec), spec) for t in texts], dtype=torch.long)
+    y = torch.tensor([lab for _, lab in pairs], dtype=torch.long)
+    tr, va = _split(len(x), val_split, rng)
+    tr = _subsample(tr, fraction)
+    spec["common"] = _common(x[tr].numpy(), len(spec["vocab"]))
+    log(f"{len(texts):,} sentences · up to {ctx} {'word pieces' if key else 'characters'} each")
+    return Prepared(_describe_sentences(cfg), x[tr], y[tr], x[va], y[va], spec, lambda b: b)
 
 
 def _ingest_text(uid: str, filename: str, data: bytes) -> dict:

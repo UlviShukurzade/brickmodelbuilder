@@ -51,6 +51,7 @@ function BrickNodeView({ id, data, selected }: NodeProps<BrickNodeT>) {
   const isOutput = data.brick === 'Output'
   const sub = summary(data.brick, data.params)
   const state = report?.error ? 'error' : report?.warning ? 'warning' : ''
+  const pre = data.pretrained ? report?.pretrained : null
   const flow = useStore((s) => (s.previewOn && s.tab === 'build' ? s.preview?.nodes[id] : undefined))
   const example = useStore((s) => (isInput ? s.preview?.example : undefined))
   const plane = useStore((s) => (isInput || isOutput ? s.preview?.plane : undefined))
@@ -66,6 +67,18 @@ function BrickNodeView({ id, data, selected }: NodeProps<BrickNodeT>) {
       <div className="brick-body">
         <div className="brick-title">
           <span>{spec?.label ?? data.brick}</span>
+          {pre && (
+            <span
+              className={`brick-pre ${pre.state}`}
+              title={
+                pre.state === 'kept'
+                  ? `Starts from what ${pre.from} learned`
+                  : `Its size no longer fits what ${pre.from} learned, so it starts fresh from random numbers`
+              }
+            >
+              {pre.state === 'kept' ? 'trained' : 'fresh'}
+            </span>
+          )}
           {state && <span className={`brick-flag ${state}`}>{state === 'error' ? '!' : '•'}</span>}
         </div>
         {sub && <div className="brick-sub">{sub}</div>}
