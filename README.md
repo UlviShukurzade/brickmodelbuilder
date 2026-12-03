@@ -1,5 +1,8 @@
 # Brick
 
+[![tests](https://github.com/UlviShukurzade/brickmodelbuilder/actions/workflows/tests.yml/badge.svg)](https://github.com/UlviShukurzade/brickmodelbuilder/actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Build, train and deploy neural networks visually, without writing any PyTorch code.
 
 Snap layers ("bricks") together on a canvas: classifiers, CNNs, LSTMs, or a tiny GPT that writes text. Brick works out every tensor shape as you go
@@ -8,11 +11,10 @@ what it did to it, so you can see what a model is doing instead of treating it a
 loss curves live. When the model is trained, deploy it as a REST API with one click or
 download it as plain PyTorch code, ONNX, TorchScript or a ready-to-run Docker bundle.
 
-![A spiral classifier learning live in Brick: every layer is drawn over the whole input plane, and the Output paints its guess around the data](docs/images/watch-it-learn.jpg)
+![A spiral classifier learning live in Brick, from random weights to 97% right in 375 steps](docs/images/demo.gif)
 
-*Watch it learn: press play on the Build tab and the model trains right there. For 2-D data every layer is drawn over the whole
-plane: the first Linear draws straight lines, ReLU folds them, the next layers bend them into curves, and the Output paints its
-guess around the data (right: the spiral it found, 99% right on examples it never trained on).*
+*A spiral classifier learning live, from random weights to 97% right in 375 steps (sped up about 3×). Every layer is drawn over
+the whole input plane, and on the right the Output paints its guess around the data.*
 
 ## Quick start
 
@@ -33,6 +35,12 @@ cd backend && uv run pytest                     # end-to-end tests: build → tr
 ```
 
 ## A quick tour
+
+**Watch it learn.** Press play on the Build tab and the model trains right there. For 2-D data every layer is drawn over the whole
+plane: the first Linear draws straight lines, ReLU folds them, the next layers bend them into curves, and the Output paints its
+guess around the data. Here: the spiral it found, 99% right on examples it never trained on.
+
+![A trained spiral classifier: every layer drawn over the whole input plane, and the Output's guess map around the data](docs/images/watch-it-learn.jpg)
 
 **Race two versions.** Pin your model as A, change something, and watch both learn from the same start on the same batches.
 Here B has no ReLU, so it can only cut the plane with straight lines: 43% against A's 100%.
