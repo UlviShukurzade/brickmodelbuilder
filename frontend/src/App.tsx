@@ -183,10 +183,10 @@ function TopBar({ onNew }: { onNew: () => void }) {
   return (
     <header className="topbar">
       <div className="brand">
-        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden>
-          <rect x="2" y="13" width="9" height="7" rx="1.5" fill="#f26b3a" />
-          <rect x="13" y="13" width="9" height="7" rx="1.5" fill="#f2b33d" />
-          <rect x="7.5" y="4" width="9" height="7" rx="1.5" fill="#5b8def" />
+        <svg width="24" height="24" viewBox="0 0 64 64" aria-hidden>
+          <rect x="4" y="6" width="16" height="52" rx="6.5" fill="#5b8def" />
+          <rect x="23" y="6" width="29" height="22" rx="6.5" fill="#f2b33d" />
+          <rect x="23" y="31" width="37" height="27" rx="7.5" fill="#f26b3a" />
         </svg>
         <span>Brick</span>
       </div>

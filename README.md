@@ -1,4 +1,7 @@
-# Brick
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-on-dark.svg">
+  <img alt="Brick Model Builder" src="docs/brand/logo-on-light.svg" width="440">
+</picture>
 
 [![tests](https://github.com/UlviShukurzade/brickmodelbuilder/actions/workflows/tests.yml/badge.svg)](https://github.com/UlviShukurzade/brickmodelbuilder/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
