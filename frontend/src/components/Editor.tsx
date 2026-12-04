@@ -184,10 +184,20 @@ function Canvas() {
     [nodes, edges],
   )
 
-  const styledEdges = useMemo(
-    () => edges.map((e) => (analysis?.nodes[e.target]?.error ? { ...e, className: 'edge-bad' } : e)),
-    [edges, analysis],
-  )
+  // one learning step, slowly: on the way back, wires glow as thick as the blame flowing back through them
+  const step = useStore((s) => (s.stepMode?.data?.can && (s.stepMode.stage === 1 || s.stepMode.stage === 2) ? s.stepMode : null))
+  const styledEdges = useMemo(() => {
+    const bp = step?.data?.can ? step.data : null
+    const reached = new Set(bp ? bp.order.slice(0, step!.stage === 1 ? 1 : step!.sub + 1) : [])
+    const max = bp ? Math.max(1e-12, ...Object.values(bp.nodes).map((n) => n.blame)) : 1
+    return edges.map((e) => {
+      if (bp && reached.has(e.source)) {
+        const b = bp.nodes[e.source]?.blame ?? 0
+        return { ...e, className: 'edge-blame', style: { strokeWidth: 1.5 + 6 * Math.sqrt(b / max) } }
+      }
+      return analysis?.nodes[e.target]?.error ? { ...e, className: 'edge-bad' } : e
+    })
+  }, [edges, analysis, step])
 
   return (
     <div className="canvas" ref={wrapRef} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>

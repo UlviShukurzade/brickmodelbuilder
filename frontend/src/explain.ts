@@ -359,3 +359,81 @@ export function planeHint(brick: string, learned: boolean, place: 'first' | 'mid
       return null
   }
 }
+
+// ---------------------------------------------------------------- the way back (one learning step, slowly)
+/** How much blame reached a brick, in words, compared with the brick that got the most. */
+export function blameWord(b: number, max: number): string {
+  const r = max > 0 ? b / max : 0
+  return r >= 0.5 ? 'strong' : r >= 0.1 ? 'some' : r >= 0.01 ? 'weak' : 'almost none'
+}
+
+/** What a brick does with the push on the way back, in plain words. */
+export function wayBack(brick: string, p: Record<string, unknown>, e: { off?: number; weights?: { rows?: number } } | undefined, info: DatasetInfo | null): string {
+  const off = e?.off !== undefined ? Math.round(e.off * 100) : null
+  switch (brick) {
+    case 'Linear':
+      return 'The push travels back through its weights: each number that came in learns how it should have been different, more for the ones wired strongly to the outputs that were pushed. Its own weights learn how to change too (see the nudge).'
+    case 'Conv2d':
+    case 'Conv1d':
+    case 'ConvTranspose2d':
+      return "The push travels back through its filters to every spot of every map that came in: a spot is blamed where it matched a filter whose output was pushed. The filters themselves learn how to change too."
+    case 'ReLU':
+    case 'ReLU6':
+      return `It only passes the push back where its numbers were above zero on the way forward${off !== null ? `: here ${off}% were zero, so they pass nothing back` : ''}. Whatever made those numbers learns nothing from this example.`
+    case 'LeakyReLU':
+      return 'It passes the push back where its numbers were above zero, and a small part of it where they were below.'
+    case 'GELU':
+    case 'SiLU':
+      return 'It passes the push back, scaled by how steep its curve was at each number: almost nothing where the number was very negative.'
+    case 'Tanh':
+    case 'Sigmoid':
+      return 'It passes the push back, scaled by how steep its curve was at each number. Where the curve is flat (numbers far from zero) almost nothing gets through: in deep stacks this is how the blame fades away.'
+    case 'Softmax':
+      return 'It passes the push back so that the scores move together: raising one probability means lowering the others.'
+    case 'MaxPool2d':
+      return 'Only the biggest number of each window counted on the way forward, so only it gets the push. The others get no blame.'
+    case 'AvgPool2d':
+      return 'Each window was an average, so the push is shared equally by every number in the window.'
+    case 'GlobalAvgPool':
+      return "Each map was averaged into one number, so that number's push is spread evenly over the whole map."
+    case 'BatchNorm':
+    case 'LayerNorm':
+      return 'It passes the push back, rescaled the same way it rescaled the numbers. Its own scale and shift learn how to change too.'
+    case 'Dropout':
+      return 'Dropout is off while looking at one example, so it passes the push back unchanged.'
+    case 'Flatten':
+    case 'Reshape':
+    case 'ToSequence':
+      return 'It only rearranged the numbers, so the push goes back rearranged the other way: every number gets its own push.'
+    case 'Add':
+      return 'Add hands the same push to each of its inputs. That is why a skip connection works as a shortcut: the blame reaches earlier bricks without fading.'
+    case 'Multiply':
+      return 'Each input gets the push times the other inputs: where the other was big, the blame is big.'
+    case 'Concat':
+      return 'The push is split back into the parts that were joined, each going to the brick it came from.'
+    case 'SelfAttention':
+    case 'TransformerBlock':
+      return 'The push goes back through attention to every position this one looked at, more to the ones it looked at most, and into all of its weights.'
+    case 'Embedding':
+      return `The push reaches the token table. Only the rows of tokens that are in this example change${e?.weights?.rows ? ` (${e.weights.rows} rows)` : ''}: a token the model never sees here learns nothing.`
+    case 'PositionalEmbedding':
+      return 'It passes the push back unchanged, and the numbers it added for each position learn how to change.'
+    case 'ClassToken':
+      return 'The class token learns how it should start, and the rest of the push goes back to the positions behind it.'
+    case 'SequencePool':
+      return p.mode === 'first'
+        ? 'Only the first position was kept, so only it gets the push.'
+        : p.mode === 'max'
+          ? 'Only the biggest number at each feature counted, so only it gets the push.'
+          : 'It averaged the positions, so the push is shared equally by all of them.'
+    case 'LSTM':
+    case 'GRU':
+      return 'The push travels back through the steps it read, from the last to the first, fading the further back it goes.'
+    case 'Input':
+      return info?.kind === 'image'
+        ? "The push reaches the pixels: orange where a brighter pixel would have helped the right answer, blue where a darker one would have. The data can't change, but this is what Why this guess? is built on."
+        : "The push reaches the input itself: which way each number would have to move to help the right answer. The data can't change, but this is what Why this guess? is built on."
+    default:
+      return 'It passes the push back to the brick before it.'
+  }
+}

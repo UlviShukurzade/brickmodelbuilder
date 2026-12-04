@@ -4,6 +4,7 @@ import { addEdge } from '@xyflow/react'
 import {
   api,
   type Analysis,
+  type Backprop,
   type BrickSpec,
   type Catalog,
   type DatasetConfig,
@@ -22,6 +23,9 @@ export type BrickNode = Node<BrickData, 'brick'>
 
 export type Tab = 'build' | 'train' | 'deploy'
 export type LearnSpeed = 'slow' | 'normal' | 'fast'
+
+/** One learning step, slowly: 0 forward, 1 the error, 2 the way back (sub = how far back), 3 the nudge, 4 the step. */
+export type StepMode = { stage: number; sub: number; data: Backprop | null; lr: number; busy: boolean; error?: string }
 
 type Snapshot = { nodes: BrickNode[]; edges: Edge[] }
 
@@ -50,6 +54,7 @@ type State = {
   learnSpeed: LearnSpeed
   maxTimes: number | null // at Max: how many times faster than 1× the current model really learns (measured)
   race: { graph: Graph; at: number } | null // a pinned copy of the model ("A") that learns alongside it
+  stepMode: StepMode | null
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
@@ -78,6 +83,10 @@ type State = {
   setLearning: (on: boolean) => void
   setLearnSpeed: (s: LearnSpeed) => void
   setRace: (on: boolean) => void
+  startStep: () => Promise<void>
+  goStep: (stage: number, sub?: number) => Promise<void>
+  setStepLr: (lr: number) => Promise<void>
+  exitStep: () => void
 }
 
 function storedPreviewOn(): boolean {
@@ -95,6 +104,7 @@ const freshPreview = {
   learning: false,
   race: null,
   maxTimes: null,
+  stepMode: null,
 }
 
 const sessionId = () => (crypto.randomUUID?.() ?? `s${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`)
@@ -396,7 +406,45 @@ export const useStore = create<State>((set, get) => ({
   setLearning: (on) => set({ learning: on }),
   setLearnSpeed: (learnSpeed) => set({ learnSpeed }),
   setRace: (on) => set({ race: on ? { graph: get().graph(), at: Date.now() } : null }),
+
+  startStep: async () => {
+    const lr = get().stepMode?.lr ?? 0.03
+    set({ learning: false, stepMode: { stage: 0, sub: 0, data: null, lr, busy: true } })
+    await fetchStep(false)
+  },
+  goStep: async (stage, sub = 0) => {
+    const m = get().stepMode
+    if (!m) return
+    set({ stepMode: { ...m, stage, sub } })
+    if (stage === 4 && !(m.data?.can && m.data.applied)) await fetchStep(true)
+  },
+  setStepLr: async (lr) => {
+    const m = get().stepMode
+    if (!m) return
+    set({ stepMode: { ...m, lr } })
+    if (m.stage < 4) await fetchStep(false)
+  },
+  exitStep: () => set({ stepMode: null }),
 }))
+
+/** Ask for the backward pass on the example being looked at (and, with `apply`, take the step). */
+async function fetchStep(apply: boolean) {
+  const s = useStore.getState()
+  const m = s.stepMode
+  const dataset = s.project?.dataset
+  if (!m || !dataset?.id) return
+  useStore.setState({ stepMode: { ...m, busy: true, error: undefined } })
+  try {
+    const data = await api.backprop(s.liveSession, s.graph(), dataset, s.previewOpts, s.project?.training, m.lr, apply)
+    const now = useStore.getState().stepMode
+    if (!now) return
+    useStore.setState({ stepMode: { ...now, data, busy: false } })
+    if (data.can && data.applied && data.preview) useStore.setState({ preview: data.preview })
+  } catch (e) {
+    const now = useStore.getState().stepMode
+    if (now) useStore.setState({ stepMode: { ...now, busy: false, error: (e as Error).message } })
+  }
+}
 
 /** What changed between two versions of a model, in a few plain words. */
 export function graphDiff(a: Graph, b: Graph, specs: Record<string, BrickSpec>): string[] {

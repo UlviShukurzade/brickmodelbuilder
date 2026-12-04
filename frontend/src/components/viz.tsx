@@ -626,6 +626,15 @@ function PredThumb({ pred }: { pred: PreviewPrediction }) {
   return <div className="pred-thumb bad">output doesn't fit the data</div>
 }
 
+/** A list of plain numbers as a bar picture (each bar scaled by the biggest). */
+export function numbersViz(values: number[], labels?: string[]): VectorViz {
+  const scale = Math.max(1e-12, ...values.map(Math.abs))
+  const q = new Int8Array(values.map((v) => Math.round((v / scale) * 127)))
+  let bin = ''
+  new Uint8Array(q.buffer).forEach((b) => (bin += String.fromCharCode(b)))
+  return { kind: 'vector', count: values.length, shown: values.length, scale, data: btoa(bin), labels }
+}
+
 /** Word pieces back into readable text: GPT-2's pieces carry their own spaces; BERT marks the
  * pieces that continue a word with ##. */
 export function tokensText(tokens: string[]): string {
@@ -891,11 +900,11 @@ export function statsLine(s: TensorStats | undefined): string | null {
 }
 
 /** The bigger picture in the Inspector. */
-export function LargeViz({ node }: { node: PreviewNode }) {
+export function LargeViz({ node, note: withNote = true }: { node: PreviewNode; note?: boolean }) {
   if (node.error) return <div className="callout error">{node.error}</div>
   const v = node.viz
   if (!v) return null
-  const note = vizNote(v)
+  const note = withNote ? vizNote(v) : null
   return (
     <div className="viz-large">
       <VizBody viz={v} size="large" />
@@ -968,7 +977,7 @@ export function WhyView({ why, example }: { why: WhyViz; example?: PreviewExampl
   )
 }
 
-function WhyPixels({ why, img }: { why: Extract<WhyViz, { kind: 'pixels' }>; img: PreviewExample | null }) {
+export function WhyPixels({ why, img, size = 180 }: { why: { h: number; w: number; scale: number; data: string }; img: PreviewExample | null; size?: number }) {
   const paint = useMemo<Painter>(() => {
     const q = int8(why)
     const raw = img ? bytes(img) : null
@@ -992,7 +1001,7 @@ function WhyPixels({ why, img }: { why: Extract<WhyViz, { kind: 'pixels' }>; img
       }
     }
   }, [why, img])
-  const [cw, ch] = fit(why.w, why.h, 180, 180)
+  const [cw, ch] = fit(why.w, why.h, size, size)
   return <Pixels w={why.w} h={why.h} cssW={cw} cssH={ch} paint={paint} />
 }
 

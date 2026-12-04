@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-from . import datasets, deploy, hub, live, preview, store, templates  # noqa: E402
+from . import backprop, datasets, deploy, hub, live, preview, store, templates  # noqa: E402
 from .codegen import generate_code  # noqa: E402
 from .graph import CompileError, analyze  # noqa: E402
 from .layers import catalog  # noqa: E402
@@ -185,6 +185,26 @@ def post_live(req: LiveReq):
         bad(str(e))
     except Exception as e:
         bad(f"Live training failed: {type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
+
+
+class BackpropReq(LiveReq):
+    lr: float = 0.03
+    apply: bool = False
+
+
+@app.post("/api/backprop")
+def post_backprop(req: BackpropReq):
+    """One learning step, slowly: how the error travels back through every brick for the example
+    being looked at, and how each brick's weights would change. With `apply`, take the step."""
+    try:
+        return backprop.step(req.session, req.graph, req.dataset or {}, req.seed, req.config, req.index, req.text,
+                             req.lr, req.apply, req.download)
+    except preview.NeedsDownload as e:
+        return {"needs_download": True, "message": str(e)}
+    except ValueError as e:
+        bad(str(e))
+    except Exception as e:
+        bad(f"The way back failed: {type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
 
 
 @app.delete("/api/live/{session}")

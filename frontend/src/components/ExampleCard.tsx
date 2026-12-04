@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, type LiveInfo, type PlaneInfo, type Preview, type PreviewExample, type PreviewPrediction, type Task } from '../api'
+import { api, type BackpropAnswer, type LiveInfo, type PlaneInfo, type Preview, type PreviewExample, type PreviewPrediction, type Task } from '../api'
 import { graphDiff, useStore, type LearnSpeed } from '../store'
+import { blameWord, wayBack } from '../explain'
 import { ExampleImage, Legend, PlaneView } from './viz'
 
 /** How fast "Watch it learn" goes: steps per request, and at most one request every `every` ms.
@@ -373,6 +374,247 @@ function LearnPanel({ live, plane, preview }: { live: LiveInfo; plane: boolean; 
           Race it against a change →
         </button>
       )}
+      {!racing && !learning && (
+        <button
+          className="linkish race-link"
+          onClick={() => useStore.getState().startStep()}
+          title="Follow one learning step on this example: the guess, the error, the way back through every brick, and the change to every weight"
+        >
+          One step, slowly →
+        </button>
+      )}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------- one learning step, slowly
+const STAGES = ['Forward', 'The error', 'The way back', 'The nudge', 'One step later']
+const STEP_SIZES: [number, string, string][] = [
+  [0.01, 'small', 'A small step (learning rate 0.01): the answer barely moves'],
+  [0.03, 'medium', 'A medium step (learning rate 0.03)'],
+  [0.1, 'big', 'A big step (learning rate 0.1): it fixes this example faster, and often breaks others'],
+]
+const pct = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${Math.round(v * 100)}%`)
+
+/** The Output's answer and its push: the right answer plus the classes it got most wrong. */
+function AnswerRows({ a, after }: { a: Extract<BackpropAnswer, { kind: 'classes' }>; after?: Extract<BackpropAnswer, { kind: 'classes' }> }) {
+  const order = a.probs.map((p, i) => [p, i] as const).sort((x, y) => y[0] - x[0]).map(([, i]) => i)
+  const rows = [a.right, ...order.filter((i) => i !== a.right)].slice(0, 4)
+  return (
+    <div className="step-rows">
+      {rows.map((i) => (
+        <div key={i} className={`step-row ${i === a.right ? 'right' : ''}`}>
+          <span className="n" title={a.labels[i]}>
+            {a.labels[i]}
+            {i === a.right ? ' ✓' : ''}
+          </span>
+          <span className="t">
+            <span className="f" style={{ width: `${(after ?? a).probs[i] * 100}%` }} />
+            {after && <span className="g" style={{ left: `calc(${a.probs[i] * 100}% - 1px)` }} />}
+          </span>
+          <span className={`v ${after ? '' : a.push[i] >= 0 ? 'up' : 'down'}`}>
+            {after ? `${pct(a.probs[i])}→${pct(after.probs[i])}` : `${a.push[i] >= 0 ? '▲' : '▼'} ${Math.abs(a.push[i]).toFixed(2)}`}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function StepPanel() {
+  const m = useStore((s) => s.stepMode)!
+  const nodes = useStore((s) => s.nodes)
+  const edges = useStore((s) => s.edges)
+  const specs = useStore((s) => s.specs)
+  const info = useStore((s) => s.datasetInfo)
+  const opts = useStore((s) => s.previewOpts)
+  const { goStep, exitStep, startStep, setStepLr, setPreviewOpts } = useStore.getState()
+  const d = m.data && m.data.can ? m.data : null
+  const unit = info?.tokenizer ? 'word piece' : 'character'
+
+  // a changed model ends the step; another example starts it over
+  const modelSig = useMemo(
+    () => JSON.stringify([nodes.map((n) => [n.id, n.data.brick, n.data.params, n.data.pretrained ?? null]), edges.map((e) => [e.source, e.target])]),
+    [nodes, edges],
+  )
+  const [startSig] = useState(modelSig)
+  const [startOpts] = useState(JSON.stringify(opts))
+  useEffect(() => {
+    if (modelSig !== startSig) exitStep()
+  }, [modelSig, startSig, exitStep])
+  useEffect(() => {
+    if (JSON.stringify(opts) !== startOpts) startStep()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opts])
+
+  // select the brick being talked about, so the panel on the right shows it
+  const focus = !d ? null : m.stage === 1 ? d.output : m.stage === 2 ? d.order[m.sub] : null
+  useEffect(() => {
+    if (!focus) return
+    useStore.setState({ nodes: useStore.getState().nodes.map((n) => (n.selected === (n.id === focus) ? n : { ...n, selected: n.id === focus })) })
+  }, [focus])
+
+  const last = d ? d.order.length - 1 : 0
+  const next = () => {
+    if (!d) return
+    if (m.stage === 2 && m.sub < last) goStep(2, m.sub + 1)
+    else if (m.stage < 4) goStep(m.stage + 1, 0)
+  }
+  const back = () => {
+    if (m.stage === 2 && m.sub > 0) goStep(2, m.sub - 1)
+    else if (m.stage === 3) goStep(2, last)
+    else if (m.stage > 0 && m.stage < 4) goStep(m.stage - 1, 0)
+  }
+
+  let body: React.ReactNode = null
+  if (m.error) body = <div className="callout error">{m.error}</div>
+  else if (m.data && !m.data.can) body = <div className="learn-note">{m.data.reason}</div>
+  else if (!d) body = <div className="learn-note">Working out the way back…</div>
+  else {
+    const a = d.answer
+    const guess = a.kind === 'classes' ? a.probs.indexOf(Math.max(...a.probs)) : -1
+    const maxBlame = Math.max(1e-12, ...Object.values(d.nodes).map((n) => n.blame))
+    if (m.stage === 0)
+      body = (
+        <div className="learn-note">
+          The example flows down through every brick, as always.{' '}
+          {a.kind === 'classes' ? (
+            <>
+              The model says <b>{a.labels[guess]}</b>, {pct(a.probs[guess])} sure.{' '}
+              {guess === a.right ? 'That is right, but it could be surer.' : <>The right answer is <b>{a.labels[a.right]}</b>.</>}
+            </>
+          ) : a.kind === 'next' ? (
+            <>At every position it guesses the next {unit}: it gives the right one {pct(a.right_p)} on average.</>
+          ) : (
+            <>
+              It says <b>{a.predicted[0]?.toFixed(2)}</b>; the right answer is <b>{a.actual[0]?.toFixed(2)}</b>.
+            </>
+          )}{' '}
+          Next, we work out how wrong that was.
+        </div>
+      )
+    else if (m.stage === 1)
+      body = (
+        <>
+          <div className="learn-note">
+            {a.kind === 'classes' ? (
+              <>
+                The right answer is 100% <b>{a.labels[a.right]}</b>. So: push it <span className="up">up by {a.push[a.right].toFixed(2)}</span>, and every other
+                class <span className="down">down</span> by what it got.
+              </>
+            ) : a.kind === 'next' ? (
+              <>
+                At each position: push the right next {unit} <span className="up">up</span>, every other one <span className="down">down</span>.
+              </>
+            ) : (
+              <>
+                Push the answer <span className={a.actual[0] >= a.predicted[0] ? 'up' : 'down'}>{a.actual[0] >= a.predicted[0] ? 'up' : 'down'}</span> by{' '}
+                {Math.abs(a.actual[0] - a.predicted[0]).toFixed(2)}.
+              </>
+            )}{' '}
+            The brick that made the answer gets exactly this push: that is where the way back starts.
+          </div>
+          {a.kind === 'classes' && <AnswerRows a={a} />}
+        </>
+      )
+    else if (m.stage === 2) {
+      const id = d.order[m.sub]
+      const node = nodes.find((n) => n.id === id)
+      const type = node?.data.brick ?? 'Input'
+      const e = d.nodes[id]
+      body = (
+        <div className="learn-note">
+          <b>{specs[type]?.label ?? type}</b> ({m.sub + 1} of {d.order.length} on the way back) · blame reaching it:{' '}
+          <b className="blame-word" title={e?.blame.toFixed(4)}>
+            {blameWord(e?.blame ?? 0, maxBlame)}
+          </b>
+          <br />
+          {wayBack(type, node?.data.params ?? {}, e, info)}
+        </div>
+      )
+    } else if (m.stage === 3)
+      body = (
+        <div className="learn-note">
+          Now every weight moves by <b>how much its input was on</b> × <b>how much its output was pushed</b> × the step size. The bricks with weights show their
+          change: one row per unit, one column per input, <span className="up">orange up</span>, <span className="down">blue down</span>.
+          {d.capped && ' The pushes were very big, so this step was scaled down to keep it safe.'}
+        </div>
+      )
+    else {
+      const dropped = d.score_before != null && d.score_after != null && d.score_after < d.score_before - 0.04
+      body = (
+        <>
+          <div className="learn-note">
+            {d.applied ? (
+              <>
+                Same example, one step later:{' '}
+                {a.kind === 'classes' ? <>{a.labels[a.right]}</> : <>the right next {unit}</>} went from <b>{pct(d.right_before)}</b> to{' '}
+                <b>{pct(d.right_after)}</b>. On examples it never trains on: {pct(d.score_before)} → {pct(d.score_after)}.{' '}
+                {dropped
+                  ? 'That step was too big: fixing one example broke others. Try a smaller one.'
+                  : 'Watch it learn takes thousands of these steps, on batches of examples, so the small changes add up.'}
+              </>
+            ) : (
+              'Taking the step…'
+            )}
+          </div>
+          {d.applied && a.kind === 'classes' && d.after?.kind === 'classes' && <AnswerRows a={a} after={d.after} />}
+        </>
+      )
+    }
+  }
+
+  return (
+    <div className="learn step">
+      <div className="step-head">
+        <span>
+          <b>One step, slowly</b> · {m.stage + 1}/5 {STAGES[m.stage]}
+        </span>
+        <button className="icon-btn" title="Back to learning" onClick={exitStep}>
+          ✕
+        </button>
+      </div>
+      <div className="step-dots">
+        {STAGES.map((t, i) => (
+          <span key={t} className={i === m.stage ? 'on' : i < m.stage ? 'done' : ''} title={t} />
+        ))}
+      </div>
+      {body}
+      <div className="learn-row">
+        {m.stage < 4 ? (
+          <>
+            <button className="btn small ghost" onClick={back} disabled={m.stage === 0 || m.busy}>
+              ◀ Back
+            </button>
+            <button className="btn small primary" onClick={next} disabled={!d || m.busy}>
+              {m.stage === 3 ? 'Take the step ▶' : 'Next ▶'}
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="btn small primary" onClick={() => startStep()} disabled={m.busy} title="Another step on the same example">
+              Again
+            </button>
+            <button
+              className="btn small ghost"
+              onClick={() => setPreviewOpts({ index: (opts.index + 1) % Math.max(1, useStore.getState().preview?.count ?? 1), text: null })}
+              disabled={m.busy}
+            >
+              Next example
+            </button>
+          </>
+        )}
+      </div>
+      <div className="learn-row step-size" title="How big the step is (the learning rate)">
+        <span>Step</span>
+        <div className="segmented small" role="group" aria-label="Step size">
+          {STEP_SIZES.map(([lr, label, title]) => (
+            <button key={lr} className={m.lr === lr ? 'active' : ''} title={title} onClick={() => setStepLr(lr)} disabled={m.busy}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
     </div>
   )
 }
@@ -505,6 +747,7 @@ export default function ExampleCard() {
   const state = useStore((s) => s.previewState)
   const info = useStore((s) => s.datasetInfo)
   const opts = useStore((s) => s.previewOpts)
+  const stepOn = useStore((s) => !!s.stepMode)
   const { setPreviewOn, setPreviewOpts, setTab } = useStore.getState()
 
   if (!on)
@@ -579,7 +822,7 @@ export default function ExampleCard() {
               </button>
             </div>
           )}
-          {preview.live && <LearnPanel live={preview.live} plane={!!preview.plane} preview={preview} />}
+          {stepOn ? <StepPanel /> : preview.live && <LearnPanel live={preview.live} plane={!!preview.plane} preview={preview} />}
           <Legend />
           <div className="ec-hint">
             {preview.plane

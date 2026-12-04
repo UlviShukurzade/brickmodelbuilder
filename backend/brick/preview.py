@@ -509,18 +509,13 @@ def _plane(data: datasets.Prepared, steps: list, out_name: str | None, device: t
 
 
 # ---------------------------------------------------------------- main entry
-def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | None = None,
-        allow_download: bool = False, compiled: tuple[bool, list] | None = None, why: bool = True) -> dict:
-    """`compiled` = (ok, steps) of a model that already exists (e.g. one that is learning);
-    without it the model is built fresh with random weights from `seed`."""
-    if not dataset or not dataset.get("id"):
-        raise ValueError("Pick a dataset first.")
-    data = _prepared(dataset, allow_download)
-    info, spec = data.info, data.spec
-    count = len(data.x_val)
-    index = int(index) % max(1, count)
+def example(data: datasets.Prepared, index: int, text: str | None):
+    """The example to look at: a held-out one, or text the builder typed. Returns (x_raw, y, real,
+    index, tokens): `real` is how many tokens are real when the rest is padding, `tokens` the
+    tokens as text (for text models)."""
+    spec = data.spec
+    index = int(index) % max(1, len(data.x_val))
     x_raw, y = data.x_val[index], data.y_val[index]
-
     real = None
     kind = spec["kind"]
     if text is not None and kind == "text":  # the builder typed their own text
@@ -536,10 +531,23 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
         real = max(1, sum(1 for i in ids if i != spec["pad"]))
     elif kind == "sentences":  # padding sits at the end and isn't worth looking at
         real = max(1, int((x_raw != spec["pad"]).sum()))
-
     tokens = [spec["vocab"][i] for i in x_raw.tolist()] if kind in ("text", "sentences") else None
     if tokens and real:
         tokens = tokens[:real]  # typed text: the padding after it is not worth looking at
+    return x_raw, y, real, index, tokens
+
+
+def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | None = None,
+        allow_download: bool = False, compiled: tuple[bool, list] | None = None, why: bool = True) -> dict:
+    """`compiled` = (ok, steps) of a model that already exists (e.g. one that is learning);
+    without it the model is built fresh with random weights from `seed`."""
+    if not dataset or not dataset.get("id"):
+        raise ValueError("Pick a dataset first.")
+    data = _prepared(dataset, allow_download)
+    info, spec = data.info, data.spec
+    count = len(data.x_val)
+    x_raw, y, real, index, tokens = example(data, index, text)
+    kind = spec["kind"]
     seq_len = int(spec["context"]) if kind in ("text", "sentences") else None
 
     if compiled is None:

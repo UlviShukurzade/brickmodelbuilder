@@ -1,7 +1,74 @@
-import { memo } from 'react'
+import { memo, useMemo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { CATEGORY_COLORS, fmtNum, fmtShape, useStore, type BrickNode as BrickNodeT } from '../store'
-import { Thumb } from './viz'
+import type { Backprop, BackpropNode, Preview } from '../api'
+import { Thumb, WhyPixels, numbersViz } from './viz'
+
+type Step = { stage: number; sub: number; data: Extract<Backprop, { can: true }> }
+
+/** One learning step, slowly: what this brick shows at the current stage. */
+function stepLook(id: string, isOutput: boolean, step: Step | null) {
+  if (!step) return { show: null, glow: '', delay: 0 }
+  const { stage, sub, data } = step
+  const k = data.order.indexOf(id)
+  const reached = (stage === 1 && (k === 0 || isOutput)) || (stage === 2 && (isOutput || (k >= 0 && k <= sub)))
+  if (stage === 0) return { show: null, glow: 'fwd-anim', delay: isOutput ? data.order.length : k >= 0 ? data.order.length - 1 - k : 0 }
+  if (stage === 1 || stage === 2)
+    return { show: reached ? ('push' as const) : null, glow: (stage === 1 ? k === 0 || isOutput : k === sub) ? 'step-back' : '', delay: 0 }
+  if (stage === 3) return { show: data.nodes[id]?.weights ? ('weights' as const) : null, glow: data.nodes[id]?.weights ? 'step-back' : '', delay: 0 }
+  return { show: null, glow: 'fwd-anim', delay: isOutput ? data.order.length : k >= 0 ? data.order.length - 1 - k : 0 }
+}
+
+function StepThumb({ e, kind, isOutput, answer, example }: {
+  e: BackpropNode | undefined
+  kind: 'push' | 'weights'
+  isOutput: boolean
+  answer: Extract<Backprop, { can: true }>['answer']
+  example: Preview['example'] | undefined
+}) {
+  if (kind === 'weights') {
+    const w = e?.weights
+    if (!w) return null
+    const pctTxt = w.relative >= 0.0005 ? `${(w.relative * 100).toFixed(2)}%` : '<0.05%'
+    return (
+      <div className="step-thumb">
+        {w.viz && <Thumb node={{ viz: w.viz }} isInput={false} />}
+        <span className="step-chip" title="How much its weights change in this step, compared with their size">
+          weights ±{pctTxt}
+        </span>
+      </div>
+    )
+  }
+  if (isOutput)
+    return answer.kind === 'classes' ? (
+      <div className="step-thumb push">
+        <Thumb node={{ viz: numbersViz(answer.push, answer.labels.length <= 12 ? answer.labels : undefined) }} isInput={false} />
+        <span className="step-chip">push</span>
+      </div>
+    ) : (
+      <div className="step-thumb push">
+        <span className="step-chip">push</span>
+      </div>
+    )
+  if (e?.input_push)
+    return (
+      <div className="step-thumb push">
+        {e.input_push.kind === 'pixels' ? (
+          <WhyPixels why={e.input_push} img={example?.kind === 'image' ? example : null} size={52} />
+        ) : (
+          <Thumb node={{ viz: e.input_push.viz }} isInput={false} />
+        )}
+        <span className="step-chip">push</span>
+      </div>
+    )
+  if (!e?.push) return null
+  return (
+    <div className="step-thumb push">
+      <Thumb node={{ viz: e.push }} isInput={false} />
+      <span className="step-chip">should change</span>
+    </div>
+  )
+}
 
 function summary(type: string, p: Record<string, unknown>): string {
   switch (type) {
@@ -55,11 +122,17 @@ function BrickNodeView({ id, data, selected }: NodeProps<BrickNodeT>) {
   const flow = useStore((s) => (s.previewOn && s.tab === 'build' ? s.preview?.nodes[id] : undefined))
   const example = useStore((s) => (isInput ? s.preview?.example : undefined))
   const plane = useStore((s) => (isInput || isOutput ? s.preview?.plane : undefined))
+  const stepData = useStore((s) => (s.stepMode?.data?.can && s.previewOn && s.tab === 'build' ? s.stepMode.data : null))
+  const stage = useStore((s) => s.stepMode?.stage ?? 0)
+  const stepSub = useStore((s) => s.stepMode?.sub ?? 0)
+  const step = useMemo<Step | null>(() => (stepData?.can ? { stage, sub: stepSub, data: stepData } : null), [stepData, stage, stepSub])
+  const stepEx = useStore((s) => (step && isInput ? s.preview?.example : undefined))
+  const look = stepLook(id, isOutput, step)
 
   return (
     <div
-      className={`brick ${selected ? 'selected' : ''} ${state} ${isInput || isOutput ? 'io' : ''}`}
-      style={{ ['--c' as string]: color }}
+      className={`brick ${selected ? 'selected' : ''} ${state} ${isInput || isOutput ? 'io' : ''} ${look.glow}`}
+      style={{ ['--c' as string]: color, ['--d' as string]: look.delay }}
       title={report?.error || report?.warning || spec?.description}
     >
       {!isInput && <Handle type="target" position={Position.Top} className="handle" />}
@@ -84,11 +157,17 @@ function BrickNodeView({ id, data, selected }: NodeProps<BrickNodeT>) {
         {sub && <div className="brick-sub">{sub}</div>}
       </div>
       <div className="brick-side">
-        {flow && !report?.error && <Thumb node={flow} isInput={isInput} example={example} plane={plane} />}
-        <div className="brick-meta">
-          {report?.shape && <span className="shape">{fmtShape(report.shape)}</span>}
-          {!!report?.params && <span className="pcount">{fmtNum(report.params)}</span>}
-        </div>
+        {look.show && step ? (
+          <StepThumb e={step.data.nodes[id]} kind={look.show} isOutput={isOutput} answer={step.data.answer} example={stepEx} />
+        ) : (
+          <>
+            {flow && !report?.error && <Thumb node={flow} isInput={isInput} example={example} plane={plane} />}
+            <div className="brick-meta">
+              {report?.shape && <span className="shape">{fmtShape(report.shape)}</span>}
+              {!!report?.params && <span className="pcount">{fmtNum(report.params)}</span>}
+            </div>
+          </>
+        )}
       </div>
       {!isOutput && <Handle type="source" position={Position.Bottom} className="handle" />}
     </div>

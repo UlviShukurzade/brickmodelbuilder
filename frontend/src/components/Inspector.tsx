@@ -4,7 +4,7 @@ import type { LearnedViz, MistakeThumb, ParamSpec, PreviewExample, WhyViz } from
 import { api } from '../api'
 import { CATEGORY_COLORS, fmtNum, fmtShape, outputLinear, useStore, type BrickNode } from '../store'
 import { CopyBlock, Modal } from './ui'
-import { EXPLAIN, plainChange, plainShape, planeHint } from '../explain'
+import { EXPLAIN, blameWord, plainChange, plainShape, planeHint, wayBack } from '../explain'
 import {
   AttentionView,
   ClassLegend,
@@ -17,6 +17,7 @@ import {
   PlaneView,
   PredictionView,
   statsLine,
+  WhyPixels,
   WhyView,
 } from './viz'
 
@@ -229,6 +230,9 @@ function NodeInspector({ node }: { node: BrickNode }) {
   const plane = flow ? preview?.plane : null
   const marker = preview?.example.kind === 'point' ? preview.example.values : null
   const pre = node.data.pretrained ? report?.pretrained : null
+  const stepMode = useStore((s) => s.stepMode)
+  const bp = stepMode?.data?.can && stepMode.stage >= 1 && stepMode.stage <= 3 ? stepMode.data : null
+  const bpe = bp?.nodes[node.id]
   const learned = (preview?.live?.step ?? 0) > 0 || pre?.state === 'kept' || (brick === 'Output' && !!preview?.pretrained?.kept)
   const nodesAll = useStore.getState().nodes
   const typeOf = (id: string) => nodesAll.find((n) => n.id === id)?.data.brick
@@ -269,6 +273,89 @@ function NodeInspector({ node }: { node: BrickNode }) {
         </div>
       )}
       {locked && <div className="callout info">Shape comes from the dataset ({datasetInfo?.name}). Change it on the Train tab.</div>}
+
+      {bp && (bpe || brick === 'Output') && (
+        <div className="flow">
+          <div className="section-title">On the way back</div>
+          {brick === 'Output' && bp.answer.kind === 'classes' && (
+            <div className="flow-step">
+              <div className="flow-label">
+                How its answer should change <span>right answer minus what it said</span>
+              </div>
+              <div className="prob-rows">
+                {bp.answer.labels.map((l, i) =>
+                  bp.answer.kind === 'classes' && (bp.answer.labels.length <= 12 || i === bp.answer.right || bp.answer.probs[i] > 0.05) ? (
+                    <div key={l} className={`prob-row ${i === bp.answer.right ? 'target' : ''}`}>
+                      <span className="prob-name">{l}</span>
+                      <span className="prob-track">
+                        <span className="prob-fill" style={{ width: `${bp.answer.probs[i] * 100}%` }} />
+                      </span>
+                      <span className={`prob-val ${bp.answer.push[i] >= 0 ? 'push-up' : 'push-down'}`}>
+                        {bp.answer.push[i] >= 0 ? '▲' : '▼'}
+                        {Math.abs(bp.answer.push[i]).toFixed(2)}
+                      </span>
+                    </div>
+                  ) : null,
+                )}
+              </div>
+              <div className="viz-caption">The right answer should be 100%, the others 0%. This push is where the way back starts.</div>
+            </div>
+          )}
+          {bpe?.push && (
+            <div className="flow-step">
+              <div className="flow-label">
+                How its output should change <span>orange up, blue down</span>
+              </div>
+              <LargeViz node={{ viz: bpe.push }} />
+              <div className="viz-caption">{wayBack(brick, node.data.params, bpe, datasetInfo)}</div>
+            </div>
+          )}
+          {bpe?.input_push && (
+            <div className="flow-step">
+              <div className="flow-label">
+                How the input should change <span>orange up, blue down</span>
+              </div>
+              {bpe.input_push.kind === 'pixels' ? (
+                <WhyPixels why={bpe.input_push} img={preview?.example.kind === 'image' ? preview.example : null} />
+              ) : (
+                <LargeViz node={{ viz: bpe.input_push.viz }} />
+              )}
+              <div className="viz-caption">{wayBack('Input', node.data.params, bpe, datasetInfo)}</div>
+            </div>
+          )}
+          {bpe && (
+            <div className="shape-flow">
+              <div>
+                <span className="k">blame</span>
+                <code title={bpe.blame.toFixed(5)}>{blameWord(bpe.blame, Math.max(1e-12, ...Object.values(bp.nodes).map((n) => n.blame)))}</code>
+              </div>
+              {bpe.off !== undefined && (
+                <div>
+                  <span className="k">passed</span>
+                  <code>{Math.round((1 - bpe.off) * 100)}% of its numbers</code>
+                </div>
+              )}
+            </div>
+          )}
+          {bpe?.weights && (
+            <div className="flow-step">
+              <div className="flow-label">
+                How its weights change{' '}
+                <span>
+                  by {bpe.weights.relative >= 0.0005 ? `${(bpe.weights.relative * 100).toFixed(2)}%` : 'less than 0.05%'} of their size
+                </span>
+              </div>
+              {bpe.weights.filters && <FiltersView viz={bpe.weights.filters} />}
+              {bpe.weights.viz && <LargeViz node={{ viz: bpe.weights.viz }} note={false} />}
+              <div className="viz-caption">
+                Each weight moves by how much its input was on × how much its output was pushed × the step size ({bp.lr}).
+                {bpe.weights.viz && ' Rows are its units (or filters), columns are what each one reads.'}
+                {bpe.weights.rows !== undefined && ` Only ${bpe.weights.rows} rows of its table change: the tokens in this example.`}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {ex && (
         <div className="explain">

@@ -399,6 +399,50 @@ export type PreviewResponse = Preview | { needs_download: true; message: string 
 
 export type PreviewOptions = { index: number; seed: number; text: string | null }
 
+// ---------------------------------------------------------------- one learning step, slowly
+/** The Output's answer, and how it should change (classification: right answer minus probabilities). */
+export type BackpropAnswer =
+  | { kind: 'classes'; labels: string[]; probs: number[]; right: number; push: number[] }
+  | { kind: 'next'; right_p: number; positions: number }
+  | { kind: 'value'; predicted: number[]; actual: number[] }
+
+export type InputPush =
+  | { kind: 'pixels'; h: number; w: number; scale: number; data: string } // int8, + = brighter would help
+  | { kind: 'values'; values: number[]; names: string[] | null; viz: Viz }
+
+/** One brick on the way back: how its output should change ("push", orange up, blue down), how much
+ * blame reached it, and how its weights change in the step. */
+export type BackpropNode = {
+  push?: Viz
+  blame: number
+  off?: number // ReLU: share of its numbers that were 0 and so pass no blame back
+  weights?: { change: number; relative: number; viz?: Viz; filters?: FiltersViz; rows?: number }
+  input_push?: InputPush
+}
+
+export type Backprop =
+  | {
+      can: true
+      loss: number
+      answer: BackpropAnswer
+      nodes: Record<string, BackpropNode>
+      order: string[] // node ids in the order the blame reaches them, from the last brick back to the Input
+      output: string | null
+      lr: number
+      capped: boolean // the pushes were so big the step was scaled down
+      index: number
+      applied: boolean
+      after?: BackpropAnswer
+      right_before?: number | null
+      right_after?: number | null
+      score_before?: number | null
+      score_after?: number | null
+      loss_before?: number | null
+      loss_after?: number | null
+      preview?: Preview
+    }
+  | { can: false; reason: string }
+
 export type SystemInfo = { torch: string; devices: string[]; defaults: TrainConfig; data_dir: string }
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -441,6 +485,8 @@ export const api = {
     download = false,
     race: Graph | null = null,
   ) => req<PreviewResponse>('POST', '/api/live', { session, graph, dataset, ...opts, steps, config, download, race }),
+  backprop: (session: string, graph: Graph, dataset: DatasetConfig, opts: PreviewOptions, config: Partial<TrainConfig> | undefined, lr: number, apply: boolean) =>
+    req<Backprop>('POST', '/api/backprop', { session, graph, dataset, ...opts, config, lr, apply }),
 
   models: () => req<HubModel[]>('GET', '/api/models'),
   downloadModel: (repo: string) => req<HubModel>('POST', '/api/models', { repo }),
