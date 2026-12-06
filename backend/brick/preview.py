@@ -288,7 +288,8 @@ def _curve(mod: nn.Module, inp: torch.Tensor) -> dict | None:
     lo, hi = -4.0, 4.0
     if vals.numel():
         q = torch.quantile(vals[:: max(1, vals.numel() // 20000)], torch.tensor([0.01, 0.99]))
-        lo, hi = max(-12.0, min(lo, float(q[0]))), min(12.0, max(hi, float(q[1])))
+        # whole numbers at the ends, so the axis reads -9 to 4 rather than -8.9701 to 4
+        lo, hi = float(math.floor(max(-12.0, min(lo, float(q[0]))))), float(math.ceil(min(12.0, max(hi, float(q[1])))))
     dev = next((p.device for p in mod.parameters()), inp.device)
     xs = torch.linspace(lo, hi, CURVE_POINTS, device=dev).requires_grad_(True)
     with torch.enable_grad():
