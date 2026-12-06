@@ -638,3 +638,18 @@ canvas.plane { display: block; border-radius: 4px; }
 @keyframes blame-flow { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 12; } }
 .prob-val.push-up { color: #ffb37a; }
 .prob-val.push-down { color: #8fb3ff; }
+
+/* activation curves and custom formulas */
+.curve { display: flex; flex-direction: column; gap: 2px; }
+.curve-svg { background: var(--bg); border-radius: 6px; }
+.curve-svg .axis { stroke: var(--border-2); stroke-width: 1; }
+.curve-svg .fn { fill: none; stroke: var(--warn); stroke-width: 2; }
+.curve-svg .sl { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.curve-svg .dot { fill: #c9d4ea; opacity: .55; }
+.curve-svg .lbl { fill: var(--faint); font-size: 9.5px; font-family: var(--mono); }
+.curve-svg .lbl.end { text-anchor: end; }
+input.mono { font-family: var(--mono); font-size: 12.5px; }
+.presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.chip { font-size: 11.5px; padding: 2px 9px; border-radius: 20px; border: 1px solid var(--border-2); background: var(--panel-3); color: var(--muted); cursor: pointer; }
+.chip:hover { color: var(--text); border-color: #46506a; }
+.chip.on { color: #fff; border-color: var(--warn); }

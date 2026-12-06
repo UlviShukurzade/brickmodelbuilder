@@ -2,7 +2,7 @@
 
 export type ParamSpec = {
   name: string
-  kind: 'int' | 'float' | 'bool' | 'choice' | 'shape'
+  kind: 'int' | 'float' | 'bool' | 'choice' | 'shape' | 'text'
   default: unknown
   label: string
   help: string
@@ -303,8 +303,13 @@ export type PreviewNode = {
   why?: WhyViz | null // Output: what pushed the model toward its guess
   plane?: MapsViz // 2-D data: what each unit outputs at every spot of the plane
   learned?: LearnedViz // pictures of the brick's own weights
+  curve?: CurveViz // activations: what it does to any number, and where this example's numbers fall
   error?: string
 }
+
+/** An activation as a curve from x0 to x1: its output (y) and slope at evenly spaced points, this
+ * example's numbers going in, and (Custom activation) the learned numbers a and b as they are now. */
+export type CurveViz = { x0: number; x1: number; y: number[]; slope: number[]; inputs: number[]; learned?: { a?: number; b?: number } }
 
 /** What a brick has learned: its weights, drawn where they mean something on their own. */
 export type FiltersViz = { kind: 'filters'; count: number; shown: number; h: number; w: number; channels: 1 | 3; data: string } // 1: int8 per filter; 3: uint8 RGB, 128 = 0

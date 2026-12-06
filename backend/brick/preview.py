@@ -274,6 +274,35 @@ def _prediction(out: torch.Tensor, data: datasets.Prepared, y: torch.Tensor, rea
     return None
 
 
+# ---------------------------------------------------------------- activation curves
+CURVE_BRICKS = ("ReLU", "ReLU6", "LeakyReLU", "GELU", "SiLU", "Tanh", "Sigmoid", "Formula")
+CURVE_POINTS = 161
+CURVE_DOTS = 240
+
+
+def _curve(mod: nn.Module, inp: torch.Tensor) -> dict | None:
+    """An activation as a curve: what it does to any number, its slope (on the way back the push
+    is multiplied by it), and where this example's numbers fall on it."""
+    vals = inp[0].detach().float().flatten().cpu()
+    vals = vals[torch.isfinite(vals)]
+    lo, hi = -4.0, 4.0
+    if vals.numel():
+        q = torch.quantile(vals[:: max(1, vals.numel() // 20000)], torch.tensor([0.01, 0.99]))
+        lo, hi = max(-12.0, min(lo, float(q[0]))), min(12.0, max(hi, float(q[1])))
+    dev = next((p.device for p in mod.parameters()), inp.device)
+    xs = torch.linspace(lo, hi, CURVE_POINTS, device=dev).requires_grad_(True)
+    with torch.enable_grad():
+        y = mod(xs)
+        (g,) = torch.autograd.grad(y.sum(), xs)
+    dots = vals[:: max(1, vals.numel() // CURVE_DOTS)][:CURVE_DOTS].clamp(lo, hi)
+    out = {"x0": _r(lo), "x1": _r(hi), "y": [_r(v) for v in y.detach().float().cpu().tolist()],
+           "slope": [_r(v) for v in g.detach().float().cpu().tolist()], "inputs": [_r(v, 3) for v in dots.tolist()]}
+    learned = {k: _r(float(getattr(mod, k).detach()), 4) for k in ("a", "b") if isinstance(getattr(mod, k, None), nn.Parameter)}
+    if learned:
+        out["learned"] = learned
+    return out
+
+
 # ---------------------------------------------------------------- what a brick has learned (its weights)
 MAX_FILTERS = 32
 
@@ -595,6 +624,11 @@ def run(graph: dict, dataset: dict, index: int = 0, seed: int = 0, text: str | N
                 a = a[:real]
             entry = {"shape": shape, "stats": _stats(a),
                      "viz": _viz(a, row_labels=tokens if tokens and a.ndim == 2 and a.shape[0] == len(tokens) else None)}
+            if s.type in CURVE_BRICKS and len(s.inputs) == 1:
+                try:
+                    entry["curve"] = _curve(s.module, env[s.inputs[0]])
+                except Exception:  # a picture is a bonus; never break the preview over it
+                    pass
             if sink:
                 w = sink[-1][0]
                 entry["attention"] = _attention_viz(w[:, :real, :real] if real else w)

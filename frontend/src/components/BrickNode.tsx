@@ -103,6 +103,8 @@ function summary(type: string, p: Record<string, unknown>): string {
       return `slope ${p.negative_slope}`
     case 'SequencePool':
       return String(p.mode)
+    case 'Formula':
+      return String(p.formula ?? '')
     case 'PositionalEmbedding':
       return `max ${p.max_len}`
     default:

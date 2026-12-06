@@ -116,6 +116,18 @@ class ClassToken(nn.Module):
         return torch.cat([self.token.expand(x.shape[0], -1, -1), x], dim=1)
 
 
+class Formula(nn.Module):
+    """A custom activation written as a formula: it holds the numbers a and b the formula learns
+    (the formula itself is written out in forward)."""
+
+    def __init__(self, a=None, b=None):
+        super().__init__()
+        if a is not None:
+            self.a = nn.Parameter(torch.tensor(float(a)))
+        if b is not None:
+            self.b = nn.Parameter(torch.tensor(float(b)))
+
+
 def gelu_tanh(x):
     """GELU computed with the tanh shortcut, as GPT-2 does."""
     return nn.functional.gelu(x, approximate="tanh")
@@ -148,7 +160,7 @@ class LearnedPositions(nn.Module):
 
 
 HELPERS = [Add, Multiply, Concat, Reshape, SequencePool, RNNBlock, SelfAttention, CausalTransformerLayer, TransformerLayer,
-           LearnedPositions, ToSequence, ClassToken]
+           LearnedPositions, ToSequence, ClassToken, Formula]
 
 # helper classes that call module-level functions, so exported code must include those too
 NEEDS = {"SelfAttention": ["causal_mask"], "CausalTransformerLayer": ["causal_mask"],

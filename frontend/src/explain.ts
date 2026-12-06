@@ -77,6 +77,11 @@ export const EXPLAIN: Record<string, Explainer> = {
     why: ACTIVATION_WHY + ' MobileNet uses it because small, capped numbers can be stored cheaply on phones without losing much.',
     look: 'Like ReLU, the blue is gone. The brightest spots are cut off at 6.',
   },
+  Formula: {
+    what: 'Your own activation: the formula is applied to every number on its own. a and b, if you use them, are numbers the model learns while it trains.',
+    why: ACTIVATION_WHY + ' Trying your own curve shows what makes a good one: it needs a bend, a slope that is not zero everywhere, and numbers that do not blow up.',
+    look: "Its curve shows what it does to any number. The dots are this example's numbers going in, and each comes out at the height of the curve above it.",
+  },
   GELU: {
     what: 'A smooth version of ReLU: large negative numbers become about zero, small ones are let through a little.',
     why: ACTIVATION_WHY + ' GELU is the usual choice in transformers like GPT.',
@@ -277,6 +282,7 @@ export function plainChange(
     case 'Tanh':
     case 'Sigmoid':
     case 'LeakyReLU':
+    case 'Formula':
       return `Works on each of the ${n(total(out))} numbers on its own, so the shape doesn't change.`
     case 'ToSequence':
       return `Each of the ${n(i![1] * i![2])} spots of the ${hw(i!)} maps becomes one position, with its ${n(i![0])} numbers.`
@@ -388,6 +394,8 @@ export function wayBack(brick: string, p: Record<string, unknown>, e: { off?: nu
     case 'Tanh':
     case 'Sigmoid':
       return 'It passes the push back, scaled by how steep its curve was at each number. Where the curve is flat (numbers far from zero) almost nothing gets through: in deep stacks this is how the blame fades away.'
+    case 'Formula':
+      return 'It passes the push back multiplied by the slope of your curve at each number (the lower line in its curve): where the curve is flat almost nothing gets through, where it is steep the push grows. If it uses a or b, they learn how to change too.'
     case 'Softmax':
       return 'It passes the push back so that the scores move together: raising one probability means lowering the others.'
     case 'MaxPool2d':

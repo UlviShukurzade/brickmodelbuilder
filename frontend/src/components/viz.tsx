@@ -5,6 +5,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AttentionViz,
+  CurveViz,
   PatchMapViz,
   EmbeddingViz,
   FiltersViz,
@@ -909,6 +910,51 @@ export function LargeViz({ node, note: withNote = true }: { node: PreviewNode; n
     <div className="viz-large">
       <VizBody viz={v} size="large" />
       {note && <div className="viz-caption">{note}</div>}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------- activation curves
+/** What an activation does to any number (the curve), with this example's numbers as dots on it, and
+ * below it the slope: on the way back, the push is multiplied by it. */
+export function CurveView({ c }: { c: CurveViz }) {
+  const W = 268
+  const H = 128
+  const SH = 42
+  const n = c.y.length
+  const xAt = (i: number) => c.x0 + ((c.x1 - c.x0) * i) / (n - 1)
+  const yLo = Math.min(0, ...c.y)
+  const yHi = Math.max(0.5, ...c.y)
+  const sLo = Math.min(0, ...c.slope)
+  const sHi = Math.max(1, ...c.slope)
+  const X = (x: number) => 6 + ((x - c.x0) / (c.x1 - c.x0 || 1)) * (W - 12)
+  const Y = (y: number) => H - 6 - ((y - yLo) / (yHi - yLo || 1)) * (H - 12)
+  const SY = (s: number) => SH - 4 - ((s - sLo) / (sHi - sLo || 1)) * (SH - 8)
+  const f = (x: number) => {
+    const t = ((x - c.x0) / (c.x1 - c.x0 || 1)) * (n - 1)
+    const i = Math.max(0, Math.min(n - 2, Math.floor(t)))
+    return c.y[i] + (c.y[i + 1] - c.y[i]) * (t - i)
+  }
+  const line = (vals: number[], toY: (v: number) => number) => vals.map((v, i) => `${X(xAt(i)).toFixed(1)},${toY(v).toFixed(1)}`).join(' ')
+  return (
+    <div className="curve">
+      <svg width={W} height={H} className="curve-svg">
+        <line x1={X(0)} x2={X(0)} y1={4} y2={H - 4} className="axis" />
+        <line x1={4} x2={W - 4} y1={Y(0)} y2={Y(0)} className="axis" />
+        <polyline points={line(c.y, Y)} className="fn" />
+        {c.inputs.map((v, i) => (
+          <circle key={i} cx={X(v)} cy={Y(f(v))} r={2.4} className="dot" />
+        ))}
+        <text x={6} y={H - 2} className="lbl">{c.x0}</text>
+        <text x={W - 6} y={H - 2} className="lbl end">{c.x1}</text>
+        <text x={X(0) + 4} y={10} className="lbl">{yHi.toFixed(1)}</text>
+      </svg>
+      <svg width={W} height={SH} className="curve-svg slope">
+        <line x1={4} x2={W - 4} y1={SY(0)} y2={SY(0)} className="axis" />
+        <polyline points={line(c.slope, SY)} className="sl" />
+        <text x={6} y={10} className="lbl">slope</text>
+        <text x={W - 6} y={10} className="lbl end">{sHi.toFixed(2)}</text>
+      </svg>
     </div>
   )
 }

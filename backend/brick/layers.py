@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from torch import nn
 
+from . import formula as Fm
 from . import modules as M
 
 Shape = tuple[int, ...]
@@ -55,10 +56,13 @@ class Brick:
     make: Maker | None = None
     expr: Expr | None = None
     helper: str | None = None  # name of a class in modules.py the exported code needs
+    # forward_code(input_vars, params, step_name) -> python expression for the generated forward(),
+    # for bricks whose module only holds weights and whose math is written out (Custom activation)
+    forward_code: Callable[[list[str], dict, str], str] | None = None
 
     def public(self) -> dict:
         d = asdict(self)
-        for k in ("make", "expr", "helper"):
+        for k in ("make", "expr", "helper", "forward_code"):
             d.pop(k)
         return d
 
@@ -298,6 +302,35 @@ for t, desc in [
     ("Sigmoid", "Squashes values into (0, 1)."),
 ]:
     register(Brick(t, t, "Activation", desc, make=_simple(t)))
+
+
+def _formula(p: dict, s: list[Shape]):
+    text = str(p.get("formula") or "").strip()
+    try:
+        tree = Fm.parse(text)
+        used = Fm.uses(tree)
+        if "x" not in used:
+            raise Fm.FormulaError("The formula has to use x, the number coming in.")
+        a, b = float(p.get("a", 1.0)), float(p.get("b", 1.0))
+        Fm.check(tree, a, b)
+    except Fm.FormulaError as e:
+        raise BrickError(str(e)) from None
+    kw = {k: v for k, v in (("a", a), ("b", b)) if k in used}
+    return Fm.FormulaModule(text, **kw), (call("Formula", **kw) if kw else None)
+
+
+def _formula_code(v: list[str], p: dict, name: str) -> str:
+    return Fm.code(Fm.parse(str(p.get("formula") or "")), {"x": v[0], "a": f"self.{name}.a", "b": f"self.{name}.b"})
+
+
+register(Brick("Formula", "Custom activation", "Activation",
+               "Your own activation: type a formula in x, like x * sigmoid(x). Use a and b for numbers the model learns.",
+               params=[P("formula", "text", "x * sigmoid(x)", "Formula",
+                         help="x is each number coming in. You can use + - * / ^, numbers, pi, e, and abs exp log sqrt sin "
+                              "cos tanh sigmoid relu softplus gelu max(·,·) min(·,·). a and b are numbers the model learns."),
+                       P("a", "float", 1.0, "a starts at", help="Where the learned number a starts, if the formula uses it."),
+                       P("b", "float", 1.0, "b starts at", help="Where the learned number b starts, if the formula uses it.")],
+               make=_formula, forward_code=_formula_code))
 
 
 def _leaky(p: dict, s: list[Shape]):

@@ -16,6 +16,7 @@ import {
   PlaneMaps,
   PlaneView,
   PredictionView,
+  CurveView,
   statsLine,
   WhyPixels,
   WhyView,
@@ -69,6 +70,35 @@ function ShapeInput({ value, onCommit, disabled }: { value: unknown; onCommit: (
   )
 }
 
+function TextInput({ value, onCommit }: { value: unknown; onCommit: (v: string) => void }) {
+  const text = String(value ?? '')
+  const [draft, setDraft] = useState(text)
+  useEffect(() => setDraft(text), [text])
+  return (
+    <input
+      className="mono"
+      value={draft}
+      spellCheck={false}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => draft !== text && onCommit(draft)}
+      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+    />
+  )
+}
+
+/** Starting points for a Custom activation: one click, then edit. */
+const FORMULA_PRESETS: { label: string; formula: string; a?: number; b?: number; title: string }[] = [
+  { label: 'ReLU', formula: 'max(x, 0)', title: 'The usual choice: zero below 0, x above' },
+  { label: 'Leaky', formula: 'max(x, a*x)', a: 0.1, title: 'A small slope below 0, and the model learns how small (a)' },
+  { label: 'Swish', formula: 'x * sigmoid(b*x)', b: 1, title: 'A smooth bend; the model learns how sharp (b)' },
+  { label: 'Soft', formula: 'softplus(x)', title: 'A smooth ReLU' },
+  { label: 'Wave', formula: 'sin(x)', title: 'Goes up and down forever: does a model learn with it?' },
+  { label: 'Square', formula: 'x^2', title: 'Forgets the sign and grows fast: watch what happens' },
+]
+
+/** Does the formula use the learned number a (or b)? */
+const usesName = (formula: unknown, name: string) => new RegExp(`(^|[^A-Za-z_0-9])${name}([^A-Za-z_0-9(]|$)`).test(String(formula ?? ''))
+
 function ParamField({ node, spec, locked }: { node: BrickNode; spec: ParamSpec; locked?: boolean }) {
   const update = useStore((s) => s.updateParams)
   const value = node.data.params[spec.name] ?? spec.default
@@ -100,6 +130,26 @@ function ParamField({ node, spec, locked }: { node: BrickNode; spec: ParamSpec; 
       )
   } else if (spec.kind === 'shape') {
     input = <ShapeInput value={value} onCommit={set} disabled={locked} />
+  } else if (spec.kind === 'text') {
+    input = (
+      <>
+        <TextInput value={value} onCommit={set} />
+        {node.data.brick === 'Formula' && (
+          <div className="presets">
+            {FORMULA_PRESETS.map((p) => (
+              <button
+                key={p.label}
+                className={`chip ${value === p.formula ? 'on' : ''}`}
+                title={`${p.formula}: ${p.title}`}
+                onClick={() => update(node.id, { formula: p.formula, ...(p.a !== undefined ? { a: p.a } : {}), ...(p.b !== undefined ? { b: p.b } : {}) })}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </>
+    )
   } else {
     input = <NumberInput value={value} spec={spec} onCommit={set} />
   }
@@ -372,6 +422,26 @@ function NodeInspector({ node }: { node: BrickNode }) {
         </div>
       )}
 
+      {flow?.curve && (
+        <div className="flow">
+          <div className="section-title">Its curve</div>
+          <div className="flow-step">
+            <div className="flow-label">
+              What it does to any number <span>from {flow.curve.x0} to {flow.curve.x1}</span>
+            </div>
+            <CurveView c={flow.curve} />
+            <div className="viz-caption">
+              The dots are this example's {flow.curve.inputs.length} numbers going in: each comes out at the height of the curve. Below, its slope:
+              on the way back the push is multiplied by it, so where the slope is 0 nothing learns.
+              {flow.curve.learned &&
+                ` Learned so far: ${Object.entries(flow.curve.learned)
+                  .map(([k, v]) => `${k} = ${v} (started at ${node.data.params[k] ?? 1})`)
+                  .join(', ')}.`}
+            </div>
+          </div>
+        </div>
+      )}
+
       {plane && (brick === 'Input' || brick === 'Output' || flow?.plane) && (
         <div className="flow">
           <div className="section-title">Across the whole plane</div>
@@ -503,9 +573,11 @@ function NodeInspector({ node }: { node: BrickNode }) {
 
       {spec.params.length > 0 && (
         <div className="params">
-          {spec.params.map((p) => (
-            <ParamField key={p.name} node={node} spec={p} locked={locked} />
-          ))}
+          {spec.params
+            .filter((p) => brick !== 'Formula' || !['a', 'b'].includes(p.name) || usesName(node.data.params.formula, p.name))
+            .map((p) => (
+              <ParamField key={p.name} node={node} spec={p} locked={locked} />
+            ))}
         </div>
       )}
 

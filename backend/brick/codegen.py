@@ -43,10 +43,13 @@ def generate_code(graph: dict, input_shape: Shape | None = None, input_dtype: st
             lines.append(f"        self.{s.name} = {s.init_code}")
     lines += ["", "    def forward(self, x):"]
     for s in steps:
-        if s.init_code:
+        brick = REGISTRY[s.type]
+        if brick.forward_code:
+            lines.append(f"        {s.name} = {brick.forward_code(s.inputs, s.params, s.name)}")
+        elif s.init_code:
             lines.append(f"        {s.name} = self.{s.name}({', '.join(s.inputs)})")
         else:
-            lines.append(f"        {s.name} = {REGISTRY[s.type].expr(s.inputs, s.params)}")
+            lines.append(f"        {s.name} = {brick.expr(s.inputs, s.params)}")
     lines.append(f"        return {gm.output}")
 
     if with_example:
